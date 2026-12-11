@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     admin_ids: str = Field(default='', alias='ADMIN_IDS')
     required_channel_id: str = Field(default='', alias='REQUIRED_CHANNEL_ID')
     required_channel_url: str = Field(default='', alias='REQUIRED_CHANNEL_URL')
+    require_channel_subscription: bool = Field(default=True, alias='REQUIRE_CHANNEL_SUBSCRIPTION')
     database_url: str = Field(default='', alias='DATABASE_URL')
 
     telegram_api_id: int = Field(default=0, alias='TELEGRAM_API_ID')
