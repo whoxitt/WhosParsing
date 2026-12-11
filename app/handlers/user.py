@@ -41,7 +41,10 @@ async def ensure_user(tg):
     return u
 
 async def is_subscribed(bot, uid):
-    if not settings.required_channel_id: return True
+    # Подписка проверяется только если явно включена в переменных окружения.
+    # Значение REQUIRE_CHANNEL_SUBSCRIPTION=false полностью отключает этот gate.
+    if not settings.require_channel_subscription or not settings.required_channel_id:
+        return True
     try:
         member=await bot.get_chat_member(settings.required_channel_id,uid)
         return member.status in ('member','administrator','creator')
