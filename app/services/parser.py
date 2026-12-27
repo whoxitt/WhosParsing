@@ -190,6 +190,9 @@ class ParserService:
                 access_errors = 0
                 notification_errors = 0
                 already_assigned = 0
+                already_assigned_names: set[str] = set()
+                already_delivered = 0
+                already_delivered_names: set[str] = set()
                 checked_successfully: set[int] = set()
                 attempted_by_account: set[tuple[int, int]] = set()
                 found_names: list[str] = []
@@ -293,7 +296,10 @@ class ParserService:
                             # Personal search checks a small bounded batch concurrently.
                             # This reduces idle time between Telegram profile requests while
                             # keeping pressure on each connected account deliberately low.
-                            concurrency = max(1, min(3, settings.parser_max_profile_checks_per_account)) if personal else 1
+                            # Personal mode uses a bounded parallel batch so one slow
+                            # profile request does not hold up the whole batch.
+                            # Keep the cap conservative to avoid Telegram flood limits.
+                            concurrency = max(4, min(8, settings.parser_max_profile_checks_per_account)) if personal else 1
                             for offset in range(0, len(candidates), concurrency):
                                 if stop_event.is_set() or sent >= target or asyncio.get_running_loop().time() > deadline:
                                     break
@@ -361,6 +367,10 @@ class ParserService:
                                             notification_errors += 1
                                     elif outcome == "already_assigned":
                                         already_assigned += 1
+                                        already_assigned_names.add(display_identity)
+                                    elif outcome == "already_delivered":
+                                        already_delivered += 1
+                                        already_delivered_names.add(display_identity)
 
                                 if attempted_count % 5 == 0 or batch:
                                     await send_status(progress_text(), True)
@@ -385,14 +395,29 @@ class ParserService:
                 if found_names:
                     final_text += "\n\nНайдены владельцы NFT:\n" + "\n".join(found_names)
                 if repeated_names:
-                    final_text += "\n\nРанее встречались:\n" + "\n".join(sorted(repeated_names))
+                    repeated_preview = sorted(repeated_names)[:20]
+                    extra_repeats = len(repeated_names) - len(repeated_preview)
+                    final_text += (
+                        "\n\nРанее встречались в общей истории участников "
+                        "(это не означает, что им выдавали NFT):\n"
+                        + "\n".join(repeated_preview)
+                        + (f"\nИ ещё: {extra_repeats}" if extra_repeats > 0 else "")
+                    )
                 if notification_errors:
                     final_text += (
                         f"\n\nВнимание: {notification_errors} уведомлений не доставлено. "
                         "Профили сохранены и закреплены за вами; отправка будет повторена при следующем запуске."
                     )
                 if already_assigned:
-                    final_text += f"\nУже выданы другим пользователям: {already_assigned}."
+                    final_text += (
+                        f"\n\nУже выданы другим пользователям: {already_assigned}"
+                        f"\n" + "\n".join(sorted(already_assigned_names))
+                    )
+                if already_delivered:
+                    final_text += (
+                        f"\n\nРанее уже отправлены вам: {already_delivered}"
+                        f"\n" + "\n".join(sorted(already_delivered_names))
+                    )
                 if attempted_count and access_errors:
                     final_text += (
                         f"\nНе удалось проверить: {access_errors}. Это не означает, что у этих пользователей нет подарков."
@@ -409,7 +434,7 @@ class ParserService:
                     requester = await db.get(User, telegram_user_id)
                     requester_username = requester.username if requester else None
                 await notify_admins(
-                    f"Парсинг завершён\nЮз: {format_user(requester_username, telegram_user_id)}\n"
+                    f"Парсинг завершён\nПользователь: {format_user(requester_username, telegram_user_id)}\n"
                     f"Найдено профилей: {sent}/{target}\nПроверено: {successful_checks}/{attempted_count}\n"
                     f"Ошибок: {access_errors + notification_errors}"
                 )
