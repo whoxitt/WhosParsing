@@ -290,62 +290,79 @@ class ParserService:
                                         candidates.append(sender)
 
                             random.shuffle(candidates)
-                            for sender in candidates:
+                            # Personal search checks a small bounded batch concurrently.
+                            # This reduces idle time between Telegram profile requests while
+                            # keeping pressure on each connected account deliberately low.
+                            concurrency = max(1, min(3, settings.parser_max_profile_checks_per_account)) if personal else 1
+                            for offset in range(0, len(candidates), concurrency):
                                 if stop_event.is_set() or sent >= target or asyncio.get_running_loop().time() > deadline:
                                     break
-                                if not isinstance(sender, TLUser) or sender.bot or sender.deleted:
-                                    continue
-                                if sender.id in checked_successfully:
-                                    continue
-                                account_user_key = (chat.account_id, sender.id)
-                                if account_user_key in attempted_by_account:
-                                    continue
-                                attempted_by_account.add(account_user_key)
-                                attempted_count += 1
-                                display_identity = f"@{sender.username}" if sender.username else f"ID {sender.id}"
-                                async with Session() as seen_db:
-                                    seen = await seen_db.get(ParticipantSeen, sender.id)
-                                    if seen:
-                                        seen.sightings += 1
-                                        seen.username = sender.username
-                                        seen.last_seen_at = datetime.now(timezone.utc)
-                                        repeated_names.add(display_identity)
-                                        repeated_count += 1
-                                    else:
-                                        seen_db.add(ParticipantSeen(telegram_user_id=sender.id, username=sender.username))
-                                    await seen_db.commit()
+                                batch = []
+                                batch_ids = set()
+                                for sender in candidates[offset:offset + concurrency]:
+                                    if stop_event.is_set() or sent + len(batch) >= target:
+                                        break
+                                    if not isinstance(sender, TLUser) or sender.bot or sender.deleted:
+                                        continue
+                                    if sender.id in checked_successfully or sender.id in batch_ids:
+                                        continue
+                                    account_user_key = (chat.account_id, sender.id)
+                                    if account_user_key in attempted_by_account:
+                                        continue
+                                    attempted_by_account.add(account_user_key)
+                                    batch_ids.add(sender.id)
+                                    attempted_count += 1
+                                    display_identity = f"@{sender.username}" if sender.username else f"ID {sender.id}"
+                                    async with Session() as seen_db:
+                                        seen = await seen_db.get(ParticipantSeen, sender.id)
+                                        if seen:
+                                            seen.sightings += 1
+                                            seen.username = sender.username
+                                            seen.last_seen_at = datetime.now(timezone.utc)
+                                            repeated_names.add(display_identity)
+                                            repeated_count += 1
+                                        else:
+                                            seen_db.add(ParticipantSeen(telegram_user_id=sender.id, username=sender.username))
+                                        await seen_db.commit()
+                                    batch.append((sender, display_identity))
 
-                                outcome, gift_count, links = await self._check_and_issue(
-                                    client, sender, chat, telegram_user_id, paid_active, send_result
+                                async def check_one(sender):
+                                    return await self._check_and_issue(
+                                        client, sender, chat, telegram_user_id, paid_active, send_result
+                                    )
+
+                                outcomes = await asyncio.gather(
+                                    *(check_one(sender) for sender, _ in batch),
+                                    return_exceptions=True,
                                 )
+                                for (sender, display_identity), outcome_data in zip(batch, outcomes):
+                                    if isinstance(outcome_data, Exception):
+                                        logger.exception(
+                                            "Concurrent NFT profile check failed account_id=%s user_id=%s",
+                                            chat.account_id, sender.id,
+                                            exc_info=(type(outcome_data), outcome_data, outcome_data.__traceback__),
+                                        )
+                                        access_errors += 1
+                                        continue
+                                    outcome, gift_count, links = outcome_data
+                                    if outcome == "access_error":
+                                        access_errors += 1
+                                    elif outcome == "db_error":
+                                        access_errors += 1
+                                        logger.error("Could not save NFT owner %s", sender.id)
+                                    else:
+                                        successful_checks += 1
+                                        checked_successfully.add(sender.id)
 
-                                if outcome == "access_error":
-                                    access_errors += 1
-                                elif outcome == "db_error":
-                                    access_errors += 1
-                                    logger.error("Could not save NFT owner %s", sender.id)
-                                else:
-                                    successful_checks += 1
-                                    checked_successfully.add(sender.id)
+                                    if outcome in ("sent", "notification_pending"):
+                                        sent += 1
+                                        found_names.append(display_identity)
+                                        if outcome == "notification_pending":
+                                            notification_errors += 1
+                                    elif outcome == "already_assigned":
+                                        already_assigned += 1
 
-                                if outcome == "sent":
-                                    sent += 1
-                                    found_names.append(
-                                        f"@{sender.username}" if sender.username else f"ID {sender.id}"
-                                    )
-                                elif outcome == "notification_pending":
-                                    sent += 1
-                                    notification_errors += 1
-                                    found_names.append(
-                                        f"@{sender.username}" if sender.username else f"ID {sender.id}"
-                                    )
-                                elif outcome == "already_assigned":
-                                    already_assigned += 1
-                                elif outcome == "already_delivered":
-                                    # This profile is already delivered to this user; don't send twice.
-                                    pass
-
-                                if attempted_count % 5 == 0:
+                                if attempted_count % 5 == 0 or batch:
                                     await send_status(progress_text(), True)
                         except Exception:
                             access_errors += 1
