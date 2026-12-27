@@ -1,3 +1,5 @@
+import asyncio
+
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery
@@ -16,6 +18,7 @@ account_manager: AccountManager | None = None
 parser_service = None
 pending_gift_diagnostics: dict[int, int] = {}
 pending_room_action: dict[int, tuple[str, int | None]] = {}
+pending_broadcast_content: dict[int, tuple[int, int]] = {}
 
 
 def admin(m):
@@ -31,6 +34,7 @@ def kb_admin():
     kb.button(text='Настройки парсера и доступа', callback_data='adm_settings')
     kb.button(text='Пользователи и доступы', callback_data='adm_users')
     kb.button(text='Платежи', callback_data='adm_payments')
+    kb.button(text='Рассылка', callback_data='adm_broadcast')
     kb.button(text='Очистить найденные NFT-профили', callback_data='adm_db_reset')
     kb.adjust(1)
     return kb.as_markup()
@@ -41,6 +45,105 @@ async def admin_home(m: Message):
     if not admin(m):
         return
     await m.answer('АДМИН-ПАНЕЛЬ\n\nВыберите раздел управления.', reply_markup=kb_admin())
+
+
+@router.callback_query(F.data == 'adm_broadcast')
+async def admin_broadcast_start(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True)
+        return
+    pending_broadcast_content.pop(c.from_user.id, None)
+    await c.message.answer(
+        'РАССЫЛКА\\n\\n'
+        'Отправьте следующим сообщением материал для рассылки: текст, фото, GIF, видео, '
+        'документ или другой поддерживаемый Telegram тип сообщения. '
+        'Подписи и форматирование будут скопированы средствами Telegram.\\n\\n'
+        'После отправки появится подтверждение перед началом рассылки.'
+    )
+    await c.answer()
+
+
+@router.message(
+    lambda m: bool(m.from_user and m.from_user.id in settings.admins
+                   and m.from_user.id in pending_broadcast_content)
+)
+async def admin_broadcast_receive(m: Message):
+    if m.chat.type != 'private':
+        await m.answer('Рассылка настраивается только в личном чате с ботом.')
+        return
+    if m.text and m.text.startswith('/'):
+        await m.answer('Отправьте материал для рассылки или нажмите «Отмена».')
+        return
+    pending_broadcast_content[m.from_user.id] = (m.chat.id, m.message_id)
+    kb = InlineKeyboardBuilder()
+    kb.button(text='Начать рассылку', callback_data='adm_broadcast_send')
+    kb.button(text='Отмена', callback_data='adm_broadcast_cancel')
+    kb.adjust(1)
+    await m.answer(
+        'Материал принят. Он будет скопирован пользователям в исходном виде, '
+        'включая GIF/видео, подписи и форматирование. Начать рассылку?',
+        reply_markup=kb.as_markup()
+    )
+
+
+@router.callback_query(F.data == 'adm_broadcast_cancel')
+async def admin_broadcast_cancel(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True)
+        return
+    pending_broadcast_content.pop(c.from_user.id, None)
+    await c.message.edit_text('Рассылка отменена.')
+    await c.answer()
+
+
+@router.callback_query(F.data == 'adm_broadcast_send')
+async def admin_broadcast_send(c: CallbackQuery, bot):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True)
+        return
+    source = pending_broadcast_content.pop(c.from_user.id, None)
+    if not source:
+        await c.answer('Материал не найден. Начните заново.', show_alert=True)
+        return
+
+    from aiogram.exceptions import TelegramRetryAfter
+    from app.db.models import User
+
+    source_chat_id, source_message_id = source
+    async with Session() as db:
+        recipient_ids = (await db.scalars(select(User.id).order_by(User.id))).all()
+
+    await c.answer('Рассылка запущена')
+    await c.message.edit_text(f'Рассылка запущена. Получателей: {len(recipient_ids)}\\nУспешно: 0\\nОшибок: 0')
+    success = 0
+    failed = 0
+    for uid in recipient_ids:
+        try:
+            await bot.copy_message(
+                chat_id=uid,
+                from_chat_id=source_chat_id,
+                message_id=source_message_id
+            )
+            success += 1
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 0.5)
+            try:
+                await bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=source_chat_id,
+                    message_id=source_message_id
+                )
+                success += 1
+            except Exception:
+                failed += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+
+    await c.message.answer(
+        f'Рассылка завершена.\\nПолучателей: {len(recipient_ids)}\\n'
+        f'Успешно: {success}\\nНе доставлено: {failed}'
+    )
 
 
 @router.callback_query(F.data == 'adm_accounts')
