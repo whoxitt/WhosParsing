@@ -192,12 +192,9 @@ class ParserService:
                 successful_checks = 0
                 access_errors = 0
                 notification_errors = 0
-                already_assigned = 0
                 checked_successfully: set[int] = set()
                 attempted_by_account: set[tuple[int, int]] = set()
                 found_names: list[str] = []
-                repeated_names: set[str] = set()
-                repeated_count = 0
                 started_at = asyncio.get_running_loop().time()
 
                 def elapsed_text():
@@ -313,11 +310,6 @@ class ParserService:
 
                             now_seen = datetime.now(timezone.utc)
                             async with Session() as seen_db:
-                                existing_ids = set((await seen_db.scalars(
-                                    select(ParticipantSeen.telegram_user_id).where(
-                                        ParticipantSeen.telegram_user_id.in_([x.id for x in batch])
-                                    )
-                                )).all())
                                 values = [
                                     {"telegram_user_id": x.id, "username": x.username,
                                      "sightings": 1, "last_seen_at": now_seen}
@@ -333,47 +325,54 @@ class ParserService:
                                 )
                                 await seen_db.execute(stmt)
                                 await seen_db.commit()
-                            for sender in batch:
-                                if sender.id in existing_ids:
-                                    repeated_names.add(
-                                        f"@{sender.username}" if sender.username else f"ID {sender.id}"
-                                    )
-                                    repeated_count += 1
 
-                            # The old implementation awaited every NFT lookup one by one.
-                            # Run a small bounded pool (default 4) and serialize only the
-                            # database reservation/delivery step so the result limit stays exact.
+                            # Use a bounded worker pool. Workers pull the next profile only
+                            # when ready, and stop pulling as soon as the requested number
+                            # of owners has been issued. This prevents scanning the entire
+                            # participant batch after reaching the result limit.
                             concurrency = max(1, min(4, int(getattr(
                                 settings, "parser_max_profile_checks_per_account", 4
                             ))))
-                            semaphore = asyncio.Semaphore(concurrency)
                             issue_lock = asyncio.Lock()
+                            limit_reached = asyncio.Event()
+                            candidate_queue: asyncio.Queue = asyncio.Queue()
+                            for candidate in batch:
+                                candidate_queue.put_nowait(candidate)
 
-                            async def check_one(sender):
+                            async def worker():
                                 nonlocal attempted_count, successful_checks, access_errors, sent
-                                nonlocal notification_errors, already_assigned
-                                if stop_event.is_set() or asyncio.get_running_loop().time() > deadline:
-                                    return
-                                async with semaphore:
-                                    if stop_event.is_set() or asyncio.get_running_loop().time() > deadline:
+                                nonlocal notification_errors
+                                while not stop_event.is_set() and not limit_reached.is_set():
+                                    if asyncio.get_running_loop().time() > deadline:
+                                        return
+                                    try:
+                                        sender = candidate_queue.get_nowait()
+                                    except asyncio.QueueEmpty:
+                                        return
+                                    # Another worker may have reached the target between
+                                    # the previous loop condition and queue retrieval.
+                                    if stop_event.is_set() or limit_reached.is_set() or sent >= target:
                                         return
                                     attempted_count += 1
                                     try:
                                         gift_count, gift_links = await get_profile_gifts(client, sender)
+                                    except asyncio.CancelledError:
+                                        raise
                                     except Exception:
                                         access_errors += 1
                                         logger.exception(
                                             "NFT_ACCESS_ERROR account_id=%s chat_id=%s user_id=%s username=%s",
                                             chat.account_id, chat.peer_id, sender.id, sender.username,
                                         )
-                                        return
+                                        continue
                                     successful_checks += 1
                                     checked_successfully.add(sender.id)
                                     if gift_count <= 0:
-                                        return
+                                        continue
                                     async with issue_lock:
                                         if stop_event.is_set() or sent >= target:
-                                            return
+                                            limit_reached.set()
+                                            continue
                                         outcome, _, _ = await self._check_and_issue(
                                             client, sender, chat, telegram_user_id, paid_active,
                                             send_result, gift_result=(gift_count, gift_links)
@@ -387,17 +386,20 @@ class ParserService:
                                             )
                                             if outcome == "notification_pending":
                                                 notification_errors += 1
+                                            if sent >= target:
+                                                limit_reached.set()
                                         elif outcome == "already_assigned":
-                                            already_assigned += 1
+                                            # Already assigned profiles are skipped silently.
+                                            pass
 
-                            tasks = [asyncio.create_task(check_one(sender)) for sender in batch]
+                            workers = [asyncio.create_task(worker()) for _ in range(min(concurrency, len(batch)))]
                             try:
-                                await asyncio.gather(*tasks)
+                                await asyncio.gather(*workers)
                             except Exception:
-                                for task in tasks:
+                                for task in workers:
                                     if not task.done():
                                         task.cancel()
-                                await asyncio.gather(*tasks, return_exceptions=True)
+                                await asyncio.gather(*workers, return_exceptions=True)
                                 raise
                             await send_status(progress_text(), True)
                         except Exception:
@@ -420,15 +422,11 @@ class ParserService:
                 )
                 if found_names:
                     final_text += "\n\nНайдены владельцы NFT:\n" + "\n".join(found_names)
-                if repeated_names:
-                    final_text += "\n\nРанее встречались:\n" + "\n".join(sorted(repeated_names))
                 if notification_errors:
                     final_text += (
                         f"\n\nВнимание: {notification_errors} уведомлений не доставлено. "
                         "Профили сохранены и закреплены за вами; отправка будет повторена при следующем запуске."
                     )
-                if already_assigned:
-                    final_text += f"\nУже выданы другим пользователям: {already_assigned}."
                 if attempted_count and access_errors:
                     final_text += (
                         f"\nНе удалось проверить: {access_errors}. Это не означает, что у этих пользователей нет подарков."
