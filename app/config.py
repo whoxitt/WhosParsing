@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     parser_max_results: int = Field(default=10, alias='PARSER_MAX_RESULTS')
     parser_cooldown_seconds: int = Field(default=300, alias='PARSER_COOLDOWN_SECONDS')
     parser_job_timeout_seconds: int = Field(default=900, alias='PARSER_MAX_SCAN_DURATION_SECONDS')
-    parser_max_profile_checks_per_account: int = Field(default=2, alias='PARSER_MAX_CONCURRENT_PROFILE_CHECKS')
+    parser_max_profile_checks_per_account: int = Field(default=4, alias='PARSER_MAX_CONCURRENT_PROFILE_CHECKS')
     parser_scan_messages_limit: int = Field(default=500, alias='PARSER_MAX_SCAN_MESSAGES_PER_CHAT')
     telethon_flood_wait_max_seconds: int = Field(default=3600, alias='TELETHON_FLOOD_WAIT_MAX_SECONDS')
 
