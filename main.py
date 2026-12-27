@@ -4,13 +4,17 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from app.config import settings
 from app.db.session import init_db, Session, engine
+from app.db.models import TgAccount, PersonalChat
 from app.handlers import user, admin
 from app.services.account_manager import AccountManager
 from app.services.parser import ParserService
 from app.services.ton import TonService
+from telethon import utils
+from sqlalchemy import select
 
 logging.basicConfig(level=getattr(logging,settings.log_level.upper(),logging.INFO),format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 accounts=AccountManager(); parser=ParserService(accounts); ton=TonService()
+personal_steps = {}
 
 async def parser_callback(c, bot):
     await c.answer()
@@ -60,6 +64,97 @@ async def parser_stop(c, bot):
         await c.answer('Активный поиск не найден.', show_alert=True)
 
 
+async def parser_mine(c, bot):
+    await c.answer()
+    personal_steps[c.from_user.id] = {"step": "link"}
+    await c.message.answer("Отправьте ссылку на открытый Telegram-чат, участники которого доступны подключённым аккаунтам.")
+
+async def personal_input(m, bot):
+    state = personal_steps.get(m.from_user.id)
+    if not state or m.chat.type != "private":
+        return
+    value = (m.text or "").strip()
+    if state["step"] == "link":
+        if not (value.startswith("https://t.me/") or value.startswith("http://t.me/") or value.startswith("@")):
+            await m.answer("Нужна публичная ссылка вида https://t.me/username.")
+            return
+        state["link"] = value
+        state["step"] = "limit"
+        await m.answer("Сколько владельцев NFT искать? Введите число от 1 до 10. Повторный запуск доступен через 3 минуты.")
+        return
+    if state["step"] == "limit":
+        try:
+            limit = int(value)
+            if not 1 <= limit <= 10:
+                raise ValueError
+        except ValueError:
+            await m.answer("Введите целое число от 1 до 10.")
+            return
+        link = state["link"]
+        raw = link.split("t.me/", 1)[1].split("?", 1)[0].strip("/") if "t.me/" in link else link.lstrip("@")
+        status_message = await m.answer("Проверяю доступ к чату…")
+        try:
+            async with Session() as db:
+                accounts_rows = (await db.scalars(select(TgAccount).where(
+                    TgAccount.is_enabled.is_(True), TgAccount.is_authorized.is_(True)
+                ).order_by(TgAccount.id))).all()
+            resolved = None
+            for account in accounts_rows:
+                try:
+                    client = await accounts.ensure_client(account.id)
+                    entity = await client.get_entity(raw)
+                    # Participant enumeration is available only where this account has access.
+                    resolved = (account.id, entity, client)
+                    break
+                except Exception:
+                    continue
+            if resolved is None:
+                await status_message.edit_text("Не удалось открыть этот чат через подключённые аккаунты. Проверьте ссылку и доступ аккаунтов.")
+                personal_steps.pop(m.from_user.id, None)
+                return
+            account_id, entity, client = resolved
+            title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(entity.id)
+            peer_id = utils.get_peer_id(entity)
+            async with Session() as db:
+                old = await db.scalar(select(PersonalChat).where(
+                    PersonalChat.user_id == m.from_user.id,
+                    PersonalChat.account_id == account_id,
+                    PersonalChat.peer_id == peer_id
+                ))
+                if old:
+                    old.enabled = True
+                    old.title = title
+                else:
+                    db.add(PersonalChat(user_id=m.from_user.id, account_id=account_id,
+                        peer_id=peer_id, title=title, username=getattr(entity, "username", None)))
+                await db.commit()
+            personal_steps.pop(m.from_user.id, None)
+
+            async def status(text, running=False):
+                kb = InlineKeyboardBuilder()
+                if running:
+                    kb.button(text="⏹ Стоп", callback_data="parser_stop")
+                try:
+                    await status_message.edit_text(text, reply_markup=kb.as_markup() if running else None)
+                except Exception:
+                    pass
+
+            async def result(username, uid, count, links, chat):
+                from app.services.formatting import format_user
+                await bot.send_message(m.from_user.id, f"Юз: {format_user(username, uid)}\\nNFT: {count}")
+
+            async def run_job():
+                try:
+                    await parser.run_for(m.from_user.id, result, status, personal=True, limit_override=limit)
+                except Exception:
+                    logging.exception("Personal parser failed for user %s", m.from_user.id)
+                    await status("Произошла ошибка во время поиска. Подробности записаны в журнал.")
+            asyncio.create_task(run_job())
+        except Exception as exc:
+            logging.exception("Could not prepare personal parser for user %s", m.from_user.id)
+            await status_message.edit_text(f"Не удалось подготовить поиск: {type(exc).__name__}.")
+            personal_steps.pop(m.from_user.id, None)
+
 async def main():
     if not settings.bot_token: raise RuntimeError('BOT_TOKEN is missing')
     if not settings.database_url: raise RuntimeError('DATABASE_URL is missing')
@@ -71,6 +166,8 @@ async def main():
     notifications.bot = bot
     parser.bot = bot
     dp=Dispatcher()
+    dp.callback_query.register(parser_mine, F.data == 'parser_mine')
+    dp.message.register(personal_input, lambda m: m.from_user is not None and m.from_user.id in personal_steps)
     user.router.callback_query.register(parser_callback, F.data == 'parser')
     user.router.callback_query.register(parser_go, F.data == 'parser_go')
     user.router.callback_query.register(parser_stop, F.data == 'parser_stop')
