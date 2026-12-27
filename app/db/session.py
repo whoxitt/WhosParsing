@@ -13,6 +13,12 @@ async def init_db():
         # Additive migration for existing PostgreSQL installations.
         await conn.execute(text("ALTER TABLE tg_accounts ADD COLUMN IF NOT EXISTS api_id BIGINT"))
         await conn.execute(text("ALTER TABLE tg_accounts ADD COLUMN IF NOT EXISTS api_hash_encrypted TEXT"))
+        await conn.execute(text("CREATE TABLE IF NOT EXISTS chat_rooms (id SERIAL PRIMARY KEY, name VARCHAR(128) NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"))
+        await conn.execute(text("ALTER TABLE chats ADD COLUMN IF NOT EXISTS room_id INTEGER REFERENCES chat_rooms(id) ON DELETE SET NULL"))
+        await conn.execute(text("INSERT INTO chat_rooms (name, enabled) SELECT 'Основная', TRUE WHERE EXISTS (SELECT 1 FROM chats WHERE room_id IS NULL) AND NOT EXISTS (SELECT 1 FROM chat_rooms)"))
+        await conn.execute(text("UPDATE chats SET room_id = (SELECT id FROM chat_rooms ORDER BY id LIMIT 1) WHERE room_id IS NULL AND EXISTS (SELECT 1 FROM chat_rooms)"))
+        await conn.execute(text("CREATE TABLE IF NOT EXISTS personal_chats (id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE, account_id INTEGER NOT NULL REFERENCES tg_accounts(id) ON DELETE CASCADE, peer_id BIGINT NOT NULL, title VARCHAR(255) NOT NULL, username VARCHAR(64), enabled BOOLEAN NOT NULL DEFAULT TRUE, CONSTRAINT uq_personal_chat UNIQUE(user_id, account_id, peer_id))"))
+        await conn.execute(text("CREATE TABLE IF NOT EXISTS participant_seen (telegram_user_id BIGINT PRIMARY KEY, username VARCHAR(64), first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), sightings INTEGER NOT NULL DEFAULT 1)"))
         # Tracks whether a discovered NFT owner notification reached the requesting user.
         # Existing orphaned owner_profiles rows remain eligible for delivery.
         await conn.execute(text("ALTER TABLE owner_profiles ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ"))

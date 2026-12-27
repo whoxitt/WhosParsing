@@ -30,6 +30,32 @@ class TgAccount(Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
+class ChatRoom(Base):
+    __tablename__ = 'chat_rooms'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class PersonalChat(Base):
+    __tablename__ = 'personal_chats'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey('users.id', ondelete='CASCADE'))
+    account_id: Mapped[int] = mapped_column(ForeignKey('tg_accounts.id', ondelete='CASCADE'))
+    peer_id: Mapped[int] = mapped_column(BigInteger)
+    title: Mapped[str] = mapped_column(String(255))
+    username: Mapped[str | None] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    __table_args__ = (UniqueConstraint('user_id','account_id','peer_id', name='uq_personal_chat'),)
+
+class ParticipantSeen(Base):
+    __tablename__ = 'participant_seen'
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    username: Mapped[str | None] = mapped_column(String(64))
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    sightings: Mapped[int] = mapped_column(Integer, default=1)
+
 class Chat(Base):
     __tablename__ = 'chats'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -38,6 +64,7 @@ class Chat(Base):
     title: Mapped[str] = mapped_column(String(255))
     username: Mapped[str | None] = mapped_column(String(64))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    room_id: Mapped[int | None] = mapped_column(ForeignKey('chat_rooms.id', ondelete='SET NULL'), nullable=True)
     cursor_message_id: Mapped[int] = mapped_column(BigInteger, default=0)
     weight: Mapped[int] = mapped_column(Integer, default=1)
     __table_args__ = (UniqueConstraint('account_id','peer_id', name='uq_chat_account_peer'),)
