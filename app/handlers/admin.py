@@ -7,7 +7,7 @@ from telethon import utils
 
 from app.config import settings
 from app.db.session import Session
-from app.db.models import TgAccount, Chat, User, OwnerProfile, Payment, ReferralReward
+from app.db.models import TgAccount, Chat, User, OwnerProfile, Payment, ReferralReward, ChatRoom
 from app.services.account_manager import AccountManager
 from app.services.gift_detector import inspect_profile_gifts
 
@@ -15,6 +15,7 @@ router = Router()
 account_manager: AccountManager | None = None
 parser_service = None
 pending_gift_diagnostics: dict[int, int] = {}
+pending_room_action: dict[int, tuple[str, int | None]] = {}
 
 
 def admin(m):
@@ -25,7 +26,7 @@ def kb_admin():
     kb = InlineKeyboardBuilder()
     kb.button(text='Аккаунты', callback_data='adm_accounts')
     kb.button(text='Добавить аккаунт', callback_data='adm_add_account')
-    kb.button(text='Чаты', callback_data='adm_chats')
+    kb.button(text='Комнаты чатов', callback_data='adm_chats')
     kb.button(text='Мониторинг', callback_data='adm_status')
     kb.button(text='Настройки парсера и доступа', callback_data='adm_settings')
     kb.button(text='Пользователи и доступы', callback_data='adm_users')
@@ -78,6 +79,58 @@ async def add_account(c: CallbackQuery):
 async def auth_text_input(m: Message):
     if not admin(m) or not account_manager or m.chat.type != 'private':
         return
+
+    room_action = pending_room_action.get(m.from_user.id)
+    if room_action:
+        action, room_id = room_action
+        raw = (m.text or '').strip()
+        if action == 'create':
+            if not raw or len(raw) > 128:
+                await m.answer('Название комнаты должно быть от 1 до 128 символов.')
+                return
+            async with Session() as db:
+                room = ChatRoom(name=raw, enabled=True)
+                db.add(room)
+                await db.commit()
+            pending_room_action.pop(m.from_user.id, None)
+            await m.answer(f'Комната «{raw}» создана. Откройте /admin → Комнаты чатов, чтобы добавить ссылки.')
+            return
+        if action == 'add':
+            link = raw
+            if not (link.startswith('https://t.me/') or link.startswith('http://t.me/') or link.startswith('@')):
+                await m.answer('Отправьте публичную ссылку вида https://t.me/username или @username.')
+                return
+            target = link.split('t.me/', 1)[1].split('?', 1)[0].strip('/') if 't.me/' in link else link.lstrip('@')
+            async with Session() as db:
+                accounts = (await db.scalars(select(TgAccount).where(
+                    TgAccount.is_enabled.is_(True), TgAccount.is_authorized.is_(True)
+                ).order_by(TgAccount.id))).all()
+            added = False
+            for acc in accounts:
+                try:
+                    client = await account_manager.ensure_client(acc.id)
+                    entity = await client.get_entity(target)
+                    peer_id = utils.get_peer_id(entity)
+                    title = getattr(entity, 'title', None) or getattr(entity, 'username', None) or str(entity.id)
+                    async with Session() as db:
+                        existing = await db.scalar(select(Chat).where(Chat.account_id == acc.id, Chat.peer_id == peer_id))
+                        if existing:
+                            existing.room_id = room_id
+                            existing.enabled = True
+                        else:
+                            db.add(Chat(account_id=acc.id, peer_id=peer_id, title=title,
+                                        username=getattr(entity, 'username', None), room_id=room_id, enabled=True))
+                        await db.commit()
+                    added = True
+                    break
+                except Exception:
+                    continue
+            if added:
+                pending_room_action.pop(m.from_user.id, None)
+                await m.answer('Чат добавлен в комнату. Для добавления следующего чата снова нажмите «Добавить чат».')
+            else:
+                await m.answer('Не удалось открыть чат ни одним подключённым аккаунтом. Проверьте ссылку и права доступа.')
+            return
 
     setup_stage = account_manager.setup_stage(m.from_user.id)
     if setup_stage in {'api_id', 'api_hash', 'phone'}:
@@ -189,19 +242,16 @@ async def account_keyboard(account_id: int):
         account = await db.get(TgAccount, account_id)
         if not account:
             return None, None
-        chats = (await db.scalars(
-            select(Chat).where(Chat.account_id == account_id).order_by(Chat.title)
-        )).all()
         phone = account.phone
+        enabled = account.is_enabled
+        authorized = account.is_authorized
     kb = InlineKeyboardBuilder()
     kb.button(text='🔎 Проверить NFT у профиля', callback_data=f'gift_diag:{account_id}')
-    kb.button(text='🔄 Синхронизировать чаты', callback_data=f'acc_sync:{account_id}')
-    for chat in chats:
-        mark = '🟢' if chat.enabled else '⚪'
-        kb.button(text=f'{mark} {chat.title[:45]}', callback_data=f'chat_toggle:{chat.id}')
-    kb.button(text='⬅️ К списку аккаунтов', callback_data='adm_chats')
+    kb.button(text='⬅️ К аккаунтам', callback_data='adm_accounts')
     kb.adjust(1)
-    return f'Аккаунт {phone} (ID {account_id})\nЧатов в базе: {len(chats)}\nНажмите на чат, чтобы включить или выключить его для парсинга.', kb.as_markup()
+    state = 'авторизован' if authorized else 'не авторизован'
+    state += ', включён' if enabled else ', выключен'
+    return f'Аккаунт {phone} (ID {account_id})\\nСтатус: {state}\\nЧаты добавляются и управляются в разделе «Комнаты чатов».', kb.as_markup()
 
 
 @router.callback_query(F.data == 'adm_chats')
@@ -210,24 +260,69 @@ async def chats(c: CallbackQuery):
         await c.answer('Нет доступа', show_alert=True)
         return
     async with Session() as db:
-        rows = (await db.scalars(select(TgAccount).order_by(TgAccount.id))).all()
-        counts = dict((await db.execute(
-            select(Chat.account_id, func.count(Chat.id)).group_by(Chat.account_id)
-        )).all())
-    if not rows:
-        await c.message.edit_text('Нет сохранённых аккаунтов. Сначала добавьте аккаунт в разделе «Аккаунты».')
-        await c.answer()
-        return
+        rooms = (await db.scalars(select(ChatRoom).order_by(ChatRoom.id))).all()
+        counts = dict((await db.execute(select(Chat.room_id, func.count(Chat.id)).group_by(Chat.room_id))).all())
     kb = InlineKeyboardBuilder()
-    for row in rows:
-        state = '🟢' if row.is_authorized and row.is_enabled else '⚠️'
-        kb.button(
-            text=f'{state} {row.phone} · чатов: {counts.get(row.id, 0)}',
-            callback_data=f'acc_chats:{row.id}',
-        )
+    kb.button(text='➕ Создать комнату', callback_data='room_create')
+    for room in rooms:
+        kb.button(text=f'{"🟢" if room.enabled else "⚪"} {room.name} · чатов: {counts.get(room.id, 0)}',
+                  callback_data=f'room_open:{room.id}')
     kb.adjust(1)
-    await c.message.edit_text('Выберите аккаунт — откроется список его чатов:', reply_markup=kb.as_markup())
+    await c.message.edit_text('Комнаты чатов. Добавляйте публичные ссылки на чаты; аккаунт с доступом будет выбран автоматически.', reply_markup=kb.as_markup())
     await c.answer()
+
+
+@router.callback_query(F.data == 'room_create')
+async def room_create(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True); return
+    pending_room_action[c.from_user.id] = ('create', None)
+    await c.message.answer('Отправьте название новой комнаты.')
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith('room_open:'))
+async def room_open(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True); return
+    room_id = int(c.data.split(':', 1)[1])
+    async with Session() as db:
+        room = await db.get(ChatRoom, room_id)
+        rows = (await db.scalars(select(Chat).where(Chat.room_id == room_id).order_by(Chat.id))).all()
+    if not room:
+        await c.answer('Комната не найдена', show_alert=True); return
+    kb = InlineKeyboardBuilder()
+    kb.button(text='➕ Добавить чат по ссылке', callback_data=f'room_add:{room_id}')
+    kb.button(text=f'{"Выключить" if room.enabled else "Включить"} комнату', callback_data=f'room_toggle:{room_id}')
+    for row in rows:
+        kb.button(text=f'{"🟢" if row.enabled else "⚪"} {row.title[:40]}', callback_data=f'chat_toggle:{row.id}')
+    kb.button(text='⬅️ К комнатам', callback_data='adm_chats')
+    kb.adjust(1)
+    await c.message.edit_text(f'Комната: {room.name}\nЧатов: {len(rows)}\nНажмите на чат, чтобы переключить его.', reply_markup=kb.as_markup())
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith('room_add:'))
+async def room_add(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True); return
+    room_id = int(c.data.split(':', 1)[1])
+    pending_room_action[c.from_user.id] = ('add', room_id)
+    await c.message.answer('Отправьте публичную ссылку на чат, например https://t.me/example.')
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith('room_toggle:'))
+async def room_toggle(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True); return
+    room_id = int(c.data.split(':', 1)[1])
+    async with Session() as db:
+        room = await db.get(ChatRoom, room_id)
+        if room:
+            room.enabled = not room.enabled
+            await db.commit()
+    await c.answer('Статус комнаты изменён. Откройте её заново, чтобы увидеть обновлённое состояние.')
 
 
 @router.callback_query(F.data.startswith('acc_chats:'))

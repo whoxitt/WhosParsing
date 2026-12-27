@@ -20,7 +20,9 @@ def menu(is_active=False):
     kb.button(text='Пробный период',callback_data='trial')
     kb.button(text='Купить доступ',callback_data='buy')
     kb.button(text='Реферальная система',callback_data='ref')
-    if is_active: kb.button(text='Парсер',callback_data='parser')
+    if is_active:
+        kb.button(text='Парсер',callback_data='parser')
+        kb.button(text='Мой парсер',callback_data='parser_mine')
     kb.adjust(1); return kb.as_markup()
 
 def subscribed_kb():
