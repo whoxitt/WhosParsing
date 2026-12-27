@@ -3,13 +3,15 @@ import logging
 import random
 from datetime import datetime, timezone, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from types import SimpleNamespace
 from sqlalchemy.dialects.postgresql import insert
 from telethon.tl.types import User as TLUser
 
 from app.config import settings
 from app.db.session import Session
-from app.db.models import User, TgAccount, Chat, OwnerProfile
+from app.db.models import User, TgAccount, Chat, OwnerProfile, ChatRoom, PersonalChat, ParticipantSeen
 from app.services.gift_detector import get_profile_gifts
 from app.services.account_manager import AccountManager
 
@@ -142,7 +144,7 @@ class ParserService:
         )
         return "sent", count, links
 
-    async def run_for(self, telegram_user_id: int, send_result, send_status):
+    async def run_for(self, telegram_user_id: int, send_result, send_status, personal: bool = False, limit_override: int | None = None):
         lock = self.user_locks.setdefault(telegram_user_id, asyncio.Lock())
         if lock.locked():
             await send_status('Ваш поиск уже выполняется.', False)
@@ -166,20 +168,22 @@ class ParserService:
                         await send_status('Доступ не активен или лимит пробного периода исчерпан. Оформите доступ в главном меню.', False)
                         return
                     from app.services.bot_settings import get_value
-                    cooldown_seconds = await get_value("parser_cooldown_seconds")
-                    max_results = await get_value("parser_max_results")
+                    cooldown_seconds = 180 if personal else await get_value("parser_cooldown_seconds")
+                    max_results = min(10, limit_override or 10) if personal else await get_value("parser_max_results")
                     trial_limit = await get_value("trial_max_profiles")
                     is_admin = telegram_user_id in settings.admins
-                    if not is_admin and user.last_parser_at and now - user.last_parser_at < timedelta(seconds=cooldown_seconds):
+                    if (personal or not is_admin) and user.last_parser_at and now - user.last_parser_at < timedelta(seconds=cooldown_seconds):
                         left = int(cooldown_seconds - (now - user.last_parser_at).total_seconds())
                         await send_status(f'Следующий запуск будет доступен через {max(left, 1)} сек.', False)
                         return
-                    if not is_admin:
+                    if personal or not is_admin:
                         user.last_parser_at = now
                     trial_remaining = trial_limit - user.trial_profiles_sent
                     await db.commit()
 
                 target = max_results if paid_active or is_admin else max(0, trial_remaining)
+                if personal:
+                    target = min(10, target)
                 sent = 0
                 attempted_count = 0
                 successful_checks = 0
@@ -189,18 +193,19 @@ class ParserService:
                 checked_successfully: set[int] = set()
                 attempted_by_account: set[tuple[int, int]] = set()
                 found_names: list[str] = []
+                repeated_names: set[str] = set()
+                repeated_count = 0
                 started_at = asyncio.get_running_loop().time()
 
                 def elapsed_text():
                     seconds = int(asyncio.get_running_loop().time() - started_at)
                     return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
-                def progress_text(chat_title: str, prefix: str = 'Парсер работает'):
+                def progress_text(chat_title: str = '', prefix: str = 'Парсер работает'):
                     elapsed_seconds = max(1, int(asyncio.get_running_loop().time() - started_at))
                     speed = attempted_count / elapsed_seconds
                     return (
                         f"{prefix}\n"
-                        f"Чат: {chat_title}\n"
                         f"Прошло времени: {elapsed_text()}\n"
                         f"Скорость: {speed:.1f} проф./сек.\n"
                         f"Профилей просмотрено: {attempted_count}\n"
@@ -211,9 +216,18 @@ class ParserService:
                     )
 
                 async with Session() as db:
-                    chats = (await db.scalars(
-                        select(Chat).where(Chat.enabled.is_(True)).order_by(Chat.id)
-                    )).all()
+                    if personal:
+                        own = (await db.scalars(select(PersonalChat).where(
+                            PersonalChat.user_id == telegram_user_id,
+                            PersonalChat.enabled.is_(True)
+                        ).order_by(PersonalChat.id))).all()
+                        chats = [SimpleNamespace(account_id=x.account_id, peer_id=x.peer_id, title=x.title, id=x.id) for x in own]
+                    else:
+                        chats = (await db.scalars(
+                            select(Chat).join(ChatRoom, Chat.room_id == ChatRoom.id, isouter=True)
+                            .where(Chat.enabled.is_(True), (Chat.room_id.is_(None)) | (ChatRoom.enabled.is_(True)))
+                            .order_by(Chat.id)
+                        )).all()
                     account_ids = set((await db.scalars(select(TgAccount.id).where(
                         TgAccount.is_enabled.is_(True), TgAccount.is_authorized.is_(True)
                     ))).all())
@@ -229,14 +243,14 @@ class ParserService:
                     if stop_event.is_set() or sent >= target or asyncio.get_running_loop().time() > deadline:
                         break
                     last_chat_title = chat.title
-                    await send_status(progress_text(chat.title), True)
+                    await send_status(progress_text(), True)
 
                     try:
                         client = await self.accounts.ensure_client(chat.account_id)
                     except Exception:
                         logger.exception("Could not restore account %s for chat %s", chat.account_id, chat.title)
                         access_errors += 1
-                        await send_status(progress_text(chat.title), True)
+                        await send_status(progress_text(), True)
                         continue
 
                     chat_lock = self.chat_locks.setdefault((chat.account_id, chat.peer_id), asyncio.Lock())
@@ -260,7 +274,7 @@ class ParserService:
                                 )
                                 candidates = []
 
-                            if not candidates and not stop_event.is_set():
+                            if not personal and not candidates and not stop_event.is_set():
                                 async for msg in client.iter_messages(entity, limit=settings.parser_scan_messages_limit):
                                     if stop_event.is_set():
                                         break
@@ -288,6 +302,18 @@ class ParserService:
                                     continue
                                 attempted_by_account.add(account_user_key)
                                 attempted_count += 1
+                                display_identity = f"@{sender.username}" if sender.username else f"ID {sender.id}"
+                                async with Session() as seen_db:
+                                    seen = await seen_db.get(ParticipantSeen, sender.id)
+                                    if seen:
+                                        seen.sightings += 1
+                                        seen.username = sender.username
+                                        seen.last_seen_at = datetime.now(timezone.utc)
+                                        repeated_names.add(display_identity)
+                                        repeated_count += 1
+                                    else:
+                                        seen_db.add(ParticipantSeen(telegram_user_id=sender.id, username=sender.username))
+                                    await seen_db.commit()
 
                                 outcome, gift_count, links = await self._check_and_issue(
                                     client, sender, chat, telegram_user_id, paid_active, send_result
@@ -320,14 +346,14 @@ class ParserService:
                                     pass
 
                                 if attempted_count % 5 == 0:
-                                    await send_status(progress_text(chat.title), True)
+                                    await send_status(progress_text(), True)
                         except Exception:
                             access_errors += 1
                             logger.exception(
                                 "PARSER_CHAT_ERROR account_id=%s chat_id=%s title=%s",
                                 chat.account_id, chat.peer_id, chat.title,
                             )
-                            await send_status(progress_text(chat.title), True)
+                            await send_status(progress_text(), True)
 
                 if stop_event.is_set():
                     prefix = '⏹ Поиск остановлен'
@@ -336,11 +362,13 @@ class ParserService:
                 else:
                     prefix = 'Поиск завершён'
 
-                final_text = progress_text(last_chat_title, prefix) + (
+                final_text = progress_text(prefix=prefix) + (
                     f"\n\nИтог: успешно проверено {successful_checks} из {attempted_count} профилей."
                 )
                 if found_names:
                     final_text += "\n\nНайдены владельцы NFT:\n" + "\n".join(found_names)
+                if repeated_names:
+                    final_text += "\n\nРанее встречались:\n" + "\n".join(sorted(repeated_names))
                 if notification_errors:
                     final_text += (
                         f"\n\nВнимание: {notification_errors} уведомлений не доставлено. "
