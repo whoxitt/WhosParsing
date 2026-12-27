@@ -19,6 +19,7 @@ parser_service = None
 pending_gift_diagnostics: dict[int, int] = {}
 pending_room_action: dict[int, tuple[str, int | None]] = {}
 pending_broadcast_content: dict[int, tuple[int, int]] = {}
+pending_broadcast_input: set[int] = set()
 
 
 def admin(m):
@@ -53,27 +54,37 @@ async def admin_broadcast_start(c: CallbackQuery):
         await c.answer('Нет доступа', show_alert=True)
         return
     pending_broadcast_content.pop(c.from_user.id, None)
+    pending_broadcast_input.add(c.from_user.id)
+    kb = InlineKeyboardBuilder()
+    kb.button(text='Отмена', callback_data='adm_broadcast_cancel')
+    kb.adjust(1)
     await c.message.answer(
         'РАССЫЛКА\\n\\n'
         'Отправьте следующим сообщением материал для рассылки: текст, фото, GIF, видео, '
         'документ или другой поддерживаемый Telegram тип сообщения. '
         'Подписи и форматирование будут скопированы средствами Telegram.\\n\\n'
-        'После отправки появится подтверждение перед началом рассылки.'
+        'После отправки появится подтверждение перед началом рассылки.',
+        reply_markup=kb.as_markup()
     )
     await c.answer()
 
 
 @router.message(
-    lambda m: bool(m.from_user and m.from_user.id in settings.admins
-                   and m.from_user.id in pending_broadcast_content)
+    lambda m: bool(
+        m.from_user
+        and m.from_user.id in settings.admins
+        and m.from_user.id in pending_broadcast_input
+        and not (m.text and m.text.startswith('/'))
+        and not (m.caption and m.caption.startswith('/'))
+    )
 )
 async def admin_broadcast_receive(m: Message):
     if m.chat.type != 'private':
         await m.answer('Рассылка настраивается только в личном чате с ботом.')
         return
-    if m.text and m.text.startswith('/'):
-        await m.answer('Отправьте материал для рассылки или нажмите «Отмена».')
-        return
+    # Режим ожидания заканчивается сразу после первого принятого материала.
+    # Дальнейшие сообщения и команды снова обрабатываются обычными хендлерами.
+    pending_broadcast_input.discard(m.from_user.id)
     pending_broadcast_content[m.from_user.id] = (m.chat.id, m.message_id)
     kb = InlineKeyboardBuilder()
     kb.button(text='Начать рассылку', callback_data='adm_broadcast_send')
@@ -91,6 +102,7 @@ async def admin_broadcast_cancel(c: CallbackQuery):
     if c.from_user.id not in settings.admins:
         await c.answer('Нет доступа', show_alert=True)
         return
+    pending_broadcast_input.discard(c.from_user.id)
     pending_broadcast_content.pop(c.from_user.id, None)
     await c.message.edit_text('Рассылка отменена.')
     await c.answer()
