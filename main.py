@@ -1,6 +1,7 @@
 import asyncio, logging
 from html import escape
 from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from app.config import settings
 from app.db.session import init_db, Session, engine
@@ -43,7 +44,7 @@ async def parser_go(c, bot):
     async def result(username, uid, count, links, chat):
         # Compact owner card: username and NFT count only, no emojis or NFT links.
         from app.services.formatting import format_user
-        message = f"Юз: {format_user(username, uid)}\nNFT: {count}"
+        message = f"Пользователь: {format_user(username, uid)}\nNFT-подарков: {count}"
         await bot.send_message(c.from_user.id, message)
 
 
@@ -64,10 +65,32 @@ async def parser_stop(c, bot):
         await c.answer('Активный поиск не найден.', show_alert=True)
 
 
+async def parser_stop_command(m, bot):
+    personal_steps.pop(m.from_user.id, None)
+    if parser.stop(m.from_user.id):
+        await m.answer("Останавливаю поиск…")
+    else:
+        await m.answer("Активный поиск не найден.")
+
+
 async def parser_mine(c, bot):
     await c.answer()
     personal_steps[c.from_user.id] = {"step": "link"}
-    await c.message.answer("Отправьте ссылку на открытый Telegram-чат, участники которого доступны подключённым аккаунтам.")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Отмена", callback_data="personal_cancel")
+    await c.message.answer(
+        "Отправьте ссылку на открытый Telegram-чат, участники которого доступны подключённым аккаунтам.",
+        reply_markup=kb.as_markup(),
+    )
+
+
+async def personal_cancel(c, bot):
+    personal_steps.pop(c.from_user.id, None)
+    try:
+        await c.message.edit_text("Настройка «Моего парсера» отменена.")
+    except Exception:
+        await c.message.answer("Настройка «Моего парсера» отменена.")
+    await c.answer("Отменено.")
 
 async def personal_input(m, bot):
     state = personal_steps.get(m.from_user.id)
@@ -80,7 +103,12 @@ async def personal_input(m, bot):
             return
         state["link"] = value
         state["step"] = "limit"
-        await m.answer("Сколько владельцев NFT искать? Введите число от 1 до 10. Повторный запуск доступен через 3 минуты.")
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Отмена", callback_data="personal_cancel")
+        await m.answer(
+            "Сколько владельцев NFT искать? Введите число от 1 до 10. Повторный запуск доступен через 3 минуты.",
+            reply_markup=kb.as_markup(),
+        )
         return
     if state["step"] == "limit":
         try:
@@ -141,7 +169,7 @@ async def personal_input(m, bot):
 
             async def result(username, uid, count, links, chat):
                 from app.services.formatting import format_user
-                await bot.send_message(m.from_user.id, f"Юз: {format_user(username, uid)}\\nNFT: {count}")
+                await bot.send_message(m.from_user.id, f"Пользователь: {format_user(username, uid)}\nNFT-подарков: {count}")
 
             async def run_job():
                 try:
@@ -155,6 +183,15 @@ async def personal_input(m, bot):
             await status_message.edit_text(f"Не удалось подготовить поиск: {type(exc).__name__}.")
             personal_steps.pop(m.from_user.id, None)
 
+async def clear_personal_input_on_command(handler, event, data):
+    # A slash-command always exits the personal parser input step and continues
+    # to its normal command handler instead of being consumed as a link/number.
+    if getattr(event, "from_user", None) and getattr(event, "text", None):
+        if event.text.lstrip().startswith("/"):
+            personal_steps.pop(event.from_user.id, None)
+    return await handler(event, data)
+
+
 async def main():
     if not settings.bot_token: raise RuntimeError('BOT_TOKEN is missing')
     if not settings.database_url: raise RuntimeError('DATABASE_URL is missing')
@@ -166,8 +203,18 @@ async def main():
     notifications.bot = bot
     parser.bot = bot
     dp=Dispatcher()
+    dp.message.middleware(clear_personal_input_on_command)
     dp.callback_query.register(parser_mine, F.data == 'parser_mine')
-    dp.message.register(personal_input, lambda m: m.from_user is not None and m.from_user.id in personal_steps)
+    dp.callback_query.register(personal_cancel, F.data == 'personal_cancel')
+    dp.message.register(parser_stop_command, Command('stop'))
+    dp.message.register(
+        personal_input,
+        lambda m: bool(
+            m.from_user and m.chat.type == 'private'
+            and m.from_user.id in personal_steps
+            and m.text and not m.text.lstrip().startswith('/')
+        ),
+    )
     user.router.callback_query.register(parser_callback, F.data == 'parser')
     user.router.callback_query.register(parser_go, F.data == 'parser_go')
     user.router.callback_query.register(parser_stop, F.data == 'parser_stop')
