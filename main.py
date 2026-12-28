@@ -92,16 +92,63 @@ async def personal_cancel(c, bot):
         await c.message.answer("Настройка «Моего парсера» отменена.")
     await c.answer("Отменено.")
 
+def _public_chat_username(value: str) -> str | None:
+    """Accept only a public t.me username link or @username."""
+    from urllib.parse import urlparse
+
+    value = (value or "").strip()
+    if value.startswith("@"):
+        username = value[1:]
+    else:
+        candidate = value if "://" in value else "https://" + value
+        parsed = urlparse(candidate)
+        if parsed.netloc.lower() not in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}:
+            return None
+        path = parsed.path.strip("/")
+        if not path or "/" in path:
+            return None
+        username = path
+    if not (5 <= len(username) <= 32) or not username.replace("_", "").isalnum():
+        return None
+    # Reserved Telegram paths are not public chat usernames.
+    if username.lower() in {"joinchat", "addstickers", "addemoji", "proxy", "socks", "share", "login", "nft"}:
+        return None
+    return username
+
+
+async def personal_link_entry(m, bot):
+    # A public chat link sent directly to the bot starts the personal flow;
+    # the user no longer needs to press «Мой парсер» first.
+    if not m.from_user or m.chat.type != "private":
+        return
+    value = (m.text or "").strip()
+    if not value or value.lstrip().startswith("/"):
+        return
+    username = _public_chat_username(value)
+    if not username:
+        return
+    personal_steps[m.from_user.id] = {"step": "limit", "link": value, "username": username}
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Отмена", callback_data="personal_cancel")
+    await m.answer(
+        f"Чат @{username} принят. Сколько владельцев NFT искать? Введите число от 1 до 10.",
+        reply_markup=kb.as_markup(),
+    )
+    return
+
+
 async def personal_input(m, bot):
     state = personal_steps.get(m.from_user.id)
     if not state or m.chat.type != "private":
         return
     value = (m.text or "").strip()
     if state["step"] == "link":
-        if not (value.startswith("https://t.me/") or value.startswith("http://t.me/") or value.startswith("@")):
-            await m.answer("Нужна публичная ссылка вида https://t.me/username.")
+        username = _public_chat_username(value)
+        if not username:
+            await m.answer("Нужна публичная публичная ссылка на открытый чат вида https://t.me/username.")
             return
         state["link"] = value
+        state["username"] = username
         state["step"] = "limit"
         kb = InlineKeyboardBuilder()
         kb.button(text="Отмена", callback_data="personal_cancel")
@@ -119,7 +166,11 @@ async def personal_input(m, bot):
             await m.answer("Введите целое число от 1 до 10.")
             return
         link = state["link"]
-        raw = link.split("t.me/", 1)[1].split("?", 1)[0].strip("/") if "t.me/" in link else link.lstrip("@")
+        raw = state.get("username") or _public_chat_username(link)
+        if not raw:
+            await status_message.edit_text("Нужна публичная ссылка вида https://t.me/username.")
+            personal_steps.pop(m.from_user.id, None)
+            return
         status_message = await m.answer("Проверяю доступ к чату…")
         try:
             async with Session() as db:
@@ -173,7 +224,7 @@ async def personal_input(m, bot):
 
             async def run_job():
                 try:
-                    await parser.run_for(m.from_user.id, result, status, personal=True, limit_override=limit)
+                    await parser.run_for(m.from_user.id, result, status, personal=True, limit_override=limit, personal_chat=(account_id, peer_id))
                 except Exception:
                     logging.exception("Personal parser failed for user %s", m.from_user.id)
                     await status("Произошла ошибка во время поиска. Подробности записаны в журнал.")
@@ -207,6 +258,14 @@ async def main():
     dp.callback_query.register(parser_mine, F.data == 'parser_mine')
     dp.callback_query.register(personal_cancel, F.data == 'personal_cancel')
     dp.message.register(parser_stop_command, Command('stop'))
+    dp.message.register(
+        personal_link_entry,
+        lambda m: bool(
+            m.from_user and m.chat.type == 'private'
+            and m.text and not m.text.lstrip().startswith('/')
+            and _public_chat_username(m.text.strip())
+        ),
+    )
     dp.message.register(
         personal_input,
         lambda m: bool(
