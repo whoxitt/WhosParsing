@@ -1,4 +1,4 @@
-import asyncio, logging
+import asyncio, logging, re
 from html import escape
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -73,13 +73,28 @@ async def parser_stop_command(m, bot):
         await m.answer("Активный поиск не найден.")
 
 
+def extract_public_chat_links(text: str) -> list[str]:
+    """Extract public t.me usernames/@names; private invite links are intentionally unsupported."""
+    found = re.findall(r'(?:https?://)?(?:www\.)?t\.me/([A-Za-z0-9_]{5,})|(?<!\w)@([A-Za-z0-9_]{5,})', text or '', re.I)
+    values = []
+    seen = set()
+    for url_name, at_name in found:
+        name = (url_name or at_name).strip()
+        if name and name.lower() not in seen and name.lower() not in {'joinchat', 'addstickers'}:
+            seen.add(name.lower())
+            values.append(name)
+    return values[:20]
+
+
 async def parser_mine(c, bot):
     await c.answer()
-    personal_steps[c.from_user.id] = {"step": "link"}
+    personal_steps[c.from_user.id] = {"step": "links"}
     kb = InlineKeyboardBuilder()
     kb.button(text="Отмена", callback_data="personal_cancel")
     await c.message.answer(
-        "Отправьте ссылку на открытый Telegram-чат, участники которого доступны подключённым аккаунтам.",
+        "Отправьте одну или несколько публичных ссылок на Telegram-чаты. "
+        "Можно отправить их одним сообщением, каждая с новой строки.\n"
+        "После проверки покажу число участников в каждом чате и общий итог.",
         reply_markup=kb.as_markup(),
     )
 
@@ -92,71 +107,120 @@ async def personal_cancel(c, bot):
         await c.message.answer("Настройка «Моего парсера» отменена.")
     await c.answer("Отменено.")
 
-def _public_chat_username(value: str) -> str | None:
-    """Accept only a public t.me username link or @username."""
-    from urllib.parse import urlparse
 
-    value = (value or "").strip()
-    if value.startswith("@"):
-        username = value[1:]
-    else:
-        candidate = value if "://" in value else "https://" + value
-        parsed = urlparse(candidate)
-        if parsed.netloc.lower() not in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}:
-            return None
-        path = parsed.path.strip("/")
-        if not path or "/" in path:
-            return None
-        username = path
-    if not (5 <= len(username) <= 32) or not username.replace("_", "").isalnum():
-        return None
-    # Reserved Telegram paths are not public chat usernames.
-    if username.lower() in {"joinchat", "addstickers", "addemoji", "proxy", "socks", "share", "login", "nft"}:
-        return None
-    return username
+async def prepare_personal_chats(user_id: int, links: list[str], status_message):
+    async with Session() as db:
+        accounts_rows = (await db.scalars(select(TgAccount).where(
+            TgAccount.is_enabled.is_(True), TgAccount.is_authorized.is_(True)
+        ).order_by(TgAccount.id))).all()
+    if not accounts_rows:
+        await status_message.edit_text("Нет подключённых Telegram-аккаунтов.")
+        personal_steps.pop(user_id, None)
+        return
 
+    resolved_chats = []
+    counts = {}
+    seen_peers = set()
+    errors = []
+    for name in links:
+        resolved = None
+        for account in accounts_rows:
+            try:
+                client = await accounts.ensure_client(account.id)
+                entity = await client.get_entity(name)
+                peer_id = utils.get_peer_id(entity)
+                if peer_id in seen_peers:
+                    resolved = (None, None, None)
+                    break
+                title = getattr(entity, "title", None) or getattr(entity, "username", None) or name
+                member_count = getattr(entity, "participants_count", None)
+                if not isinstance(member_count, int):
+                    member_count = None
+                resolved = (account, entity, (client, peer_id, title, member_count))
+                break
+            except Exception:
+                continue
+        if resolved is None:
+            errors.append(name)
+            continue
+        account, entity, data = resolved
+        if account is None:
+            continue
+        client, peer_id, title, member_count = data
+        seen_peers.add(peer_id)
+        from types import SimpleNamespace
+        chat_ref = SimpleNamespace(account_id=account.id, peer_id=peer_id, title=title, id=peer_id)
+        resolved_chats.append(chat_ref)
+        count_label = f"{title} (@{getattr(entity, 'username', None)})" if getattr(entity, 'username', None) else f"{title} [ID {peer_id}]"
+        counts[count_label] = member_count
+        async with Session() as db:
+            old = await db.scalar(select(PersonalChat).where(
+                PersonalChat.user_id == user_id,
+                PersonalChat.account_id == account.id,
+                PersonalChat.peer_id == peer_id
+            ))
+            if old:
+                old.enabled = True
+                old.title = title
+                old.username = getattr(entity, "username", None)
+            else:
+                db.add(PersonalChat(user_id=user_id, account_id=account.id, peer_id=peer_id,
+                    title=title, username=getattr(entity, "username", None)))
+            await db.commit()
 
-async def personal_link_entry(m, bot):
-    # A public chat link sent directly to the bot starts the personal flow;
-    # the user no longer needs to press «Мой парсер» first.
-    if not m.from_user or m.chat.type != "private":
+    if not resolved_chats:
+        msg = "Не удалось открыть ни один чат подключёнными аккаунтами. Проверьте публичные ссылки и доступ."
+        if errors:
+            msg += "\nНе открылись: " + ", ".join(errors)
+        await status_message.edit_text(msg)
+        personal_steps.pop(user_id, None)
         return
-    value = (m.text or "").strip()
-    if not value or value.lstrip().startswith("/"):
-        return
-    username = _public_chat_username(value)
-    if not username:
-        return
-    personal_steps[m.from_user.id] = {"step": "limit", "link": value, "username": username}
+
+    known_total = sum(v for v in counts.values() if isinstance(v, int))
+    unknown = sum(1 for v in counts.values() if v is None)
+    lines = ["Чаты готовы к поиску:"]
+    lines.extend(f"• {title}: {count if count is not None else 'число участников недоступно'}" for title, count in counts.items())
+    lines.append(f"Всего участников (по данным Telegram): {known_total}")
+    if unknown:
+        lines.append(f"Для {unknown} чатов Telegram не вернул точное число участников.")
+    if errors:
+        lines.append("Не удалось открыть: " + ", ".join(errors))
+    lines.append("\nСколько владельцев NFT искать? Введите число от 1 до 10.")
+    personal_steps[user_id] = {"step": "limit", "chats": resolved_chats, "counts": counts}
     kb = InlineKeyboardBuilder()
     kb.button(text="Отмена", callback_data="personal_cancel")
-    await m.answer(
-        f"Чат @{username} принят. Сколько владельцев NFT искать? Введите число от 1 до 10.",
-        reply_markup=kb.as_markup(),
-    )
-    return
+    await status_message.edit_text("\n".join(lines), reply_markup=kb.as_markup())
 
 
 async def personal_input(m, bot):
+    if m.chat.type != "private" or not m.from_user:
+        return
     state = personal_steps.get(m.from_user.id)
-    if not state or m.chat.type != "private":
-        return
     value = (m.text or "").strip()
-    if state["step"] == "link":
-        username = _public_chat_username(value)
-        if not username:
-            await m.answer("Нужна публичная публичная ссылка на открытый чат вида https://t.me/username.")
+
+    # A chat link sent directly to the bot starts the personal parser without
+    # requiring the user to press the «Мой парсер» menu button.
+    if state is None:
+        # Do not steal @username messages from admin profile lookup or broadcast input.
+        if m.from_user.id in admin.pending_profile_search or m.from_user.id in admin.pending_broadcast_input:
             return
-        state["link"] = value
-        state["username"] = username
-        state["step"] = "limit"
-        kb = InlineKeyboardBuilder()
-        kb.button(text="Отмена", callback_data="personal_cancel")
-        await m.answer(
-            "Сколько владельцев NFT искать? Введите число от 1 до 10. Повторный запуск доступен через 3 минуты.",
-            reply_markup=kb.as_markup(),
-        )
+        if "t.me/" not in value.lower():
+            return
+        links = extract_public_chat_links(value)
+        if not links:
+            return
+        state = {"step": "links"}
+        personal_steps[m.from_user.id] = state
+
+    if state["step"] == "links":
+        links = extract_public_chat_links(value)
+        if not links:
+            await m.answer("Не нашёл публичных ссылок. Отправьте t.me/username или @username. Можно несколько ссылок одним сообщением.")
+            return
+        status_message = await m.answer(f"Проверяю доступ к {len(links)} чат(ам)…")
+        await prepare_personal_chats(m.from_user.id, links, status_message)
         return
+
     if state["step"] == "limit":
         try:
             limit = int(value)
@@ -165,74 +229,33 @@ async def personal_input(m, bot):
         except ValueError:
             await m.answer("Введите целое число от 1 до 10.")
             return
-        link = state["link"]
-        raw = state.get("username") or _public_chat_username(link)
-        if not raw:
-            await status_message.edit_text("Нужна публичная ссылка вида https://t.me/username.")
-            personal_steps.pop(m.from_user.id, None)
-            return
-        status_message = await m.answer("Проверяю доступ к чату…")
-        try:
-            async with Session() as db:
-                accounts_rows = (await db.scalars(select(TgAccount).where(
-                    TgAccount.is_enabled.is_(True), TgAccount.is_authorized.is_(True)
-                ).order_by(TgAccount.id))).all()
-            resolved = None
-            for account in accounts_rows:
-                try:
-                    client = await accounts.ensure_client(account.id)
-                    entity = await client.get_entity(raw)
-                    # Participant enumeration is available only where this account has access.
-                    resolved = (account.id, entity, client)
-                    break
-                except Exception:
-                    continue
-            if resolved is None:
-                await status_message.edit_text("Не удалось открыть этот чат через подключённые аккаунты. Проверьте ссылку и доступ аккаунтов.")
-                personal_steps.pop(m.from_user.id, None)
-                return
-            account_id, entity, client = resolved
-            title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(entity.id)
-            peer_id = utils.get_peer_id(entity)
-            async with Session() as db:
-                old = await db.scalar(select(PersonalChat).where(
-                    PersonalChat.user_id == m.from_user.id,
-                    PersonalChat.account_id == account_id,
-                    PersonalChat.peer_id == peer_id
-                ))
-                if old:
-                    old.enabled = True
-                    old.title = title
-                else:
-                    db.add(PersonalChat(user_id=m.from_user.id, account_id=account_id,
-                        peer_id=peer_id, title=title, username=getattr(entity, "username", None)))
-                await db.commit()
-            personal_steps.pop(m.from_user.id, None)
+        chats = state["chats"]
+        counts = state["counts"]
+        status_message = await m.answer("Начинаю поиск только в указанных чатах…")
+        personal_steps.pop(m.from_user.id, None)
 
-            async def status(text, running=False):
-                kb = InlineKeyboardBuilder()
-                if running:
-                    kb.button(text="⏹ Стоп", callback_data="parser_stop")
-                try:
-                    await status_message.edit_text(text, reply_markup=kb.as_markup() if running else None)
-                except Exception:
-                    pass
+        async def status(text, running=False):
+            kb = InlineKeyboardBuilder()
+            if running:
+                kb.button(text="⏹ Стоп", callback_data="parser_stop")
+            try:
+                await status_message.edit_text(text, reply_markup=kb.as_markup() if running else None)
+            except Exception:
+                pass
 
-            async def result(username, uid, count, links, chat):
-                from app.services.formatting import format_user
-                await bot.send_message(m.from_user.id, f"Пользователь: {format_user(username, uid)}\nNFT-подарков: {count}")
+        async def result(username, uid, count, links, chat):
+            from app.services.formatting import format_user
+            await bot.send_message(m.from_user.id, f"Пользователь: {format_user(username, uid)}\nNFT-подарков: {count}")
 
-            async def run_job():
-                try:
-                    await parser.run_for(m.from_user.id, result, status, personal=True, limit_override=limit, personal_chat=(account_id, peer_id))
-                except Exception:
-                    logging.exception("Personal parser failed for user %s", m.from_user.id)
-                    await status("Произошла ошибка во время поиска. Подробности записаны в журнал.")
-            asyncio.create_task(run_job())
-        except Exception as exc:
-            logging.exception("Could not prepare personal parser for user %s", m.from_user.id)
-            await status_message.edit_text(f"Не удалось подготовить поиск: {type(exc).__name__}.")
-            personal_steps.pop(m.from_user.id, None)
+        async def run_job():
+            try:
+                await parser.run_for(m.from_user.id, result, status, personal=True,
+                    limit_override=limit, chats_override=chats, chat_member_counts=counts)
+            except Exception:
+                logging.exception("Personal parser failed for user %s", m.from_user.id)
+                await status("Произошла ошибка во время поиска. Подробности записаны в журнал.")
+        asyncio.create_task(run_job())
+
 
 async def clear_personal_input_on_command(handler, event, data):
     # A slash-command always exits the personal parser input step and continues
@@ -259,19 +282,11 @@ async def main():
     dp.callback_query.register(personal_cancel, F.data == 'personal_cancel')
     dp.message.register(parser_stop_command, Command('stop'))
     dp.message.register(
-        personal_link_entry,
-        lambda m: bool(
-            m.from_user and m.chat.type == 'private'
-            and m.text and not m.text.lstrip().startswith('/')
-            and _public_chat_username(m.text.strip())
-        ),
-    )
-    dp.message.register(
         personal_input,
         lambda m: bool(
             m.from_user and m.chat.type == 'private'
-            and m.from_user.id in personal_steps
             and m.text and not m.text.lstrip().startswith('/')
+            and (m.from_user.id in personal_steps or bool(extract_public_chat_links(m.text)))
         ),
     )
     user.router.callback_query.register(parser_callback, F.data == 'parser')
