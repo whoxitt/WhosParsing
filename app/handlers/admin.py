@@ -3,6 +3,7 @@ import asyncio
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery
+from aiogram.exceptions import SkipHandler
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import select, func, delete, update
 from telethon import utils
@@ -18,8 +19,6 @@ account_manager: AccountManager | None = None
 parser_service = None
 pending_gift_diagnostics: dict[int, int] = {}
 pending_profile_search: set[int] = set()
-pending_admin_user_search: set[int] = set()
-pending_revoke_input: set[int] = set()
 pending_room_action: dict[int, tuple[str, int | None]] = {}
 pending_broadcast_content: dict[int, tuple[int, int]] = {}
 pending_broadcast_input: set[int] = set()
@@ -37,7 +36,6 @@ def kb_admin():
     kb.button(text='Мониторинг', callback_data='adm_status')
     kb.button(text='Настройки парсера и доступа', callback_data='adm_settings')
     kb.button(text='Пользователи и доступы', callback_data='adm_users')
-    kb.button(text='Найти пользователя по ID / username', callback_data='adm_user_search')
     kb.button(text='Поиск NFT-профиля по ID / username', callback_data='adm_profile_search')
     kb.button(text='Платежи', callback_data='adm_payments')
     kb.button(text='Рассылка', callback_data='adm_broadcast')
@@ -51,6 +49,46 @@ async def admin_home(m: Message):
     if not admin(m):
         return
     await m.answer('АДМИН-ПАНЕЛЬ\n\nВыберите раздел управления.', reply_markup=kb_admin())
+
+
+def _clear_admin_input(user_id: int):
+    pending_gift_diagnostics.pop(user_id, None)
+    pending_profile_search.discard(user_id)
+    pending_room_action.pop(user_id, None)
+    pending_broadcast_content.pop(user_id, None)
+    pending_broadcast_input.discard(user_id)
+    if account_manager:
+        account_manager.setup.pop(user_id, None)
+        account_manager.pending.pop(user_id, None)
+
+
+@router.message(Command('cancel'))
+async def admin_cancel_command(m: Message):
+    if not admin(m):
+        return
+    _clear_admin_input(m.from_user.id)
+    kb = InlineKeyboardBuilder()
+    kb.button(text='В админ-панель', callback_data='adm_home')
+    await m.answer('Текущий ввод отменён. Теперь можно свободно писать боту.', reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data == 'adm_cancel_all')
+async def admin_cancel_all_callback(c: CallbackQuery):
+    if not admin(c):
+        await c.answer('Нет доступа', show_alert=True)
+        return
+    _clear_admin_input(c.from_user.id)
+    await c.message.edit_text('Действие отменено. Ожидание ввода отключено.')
+    await c.answer()
+
+
+@router.callback_query(F.data == 'adm_home')
+async def admin_home_callback(c: CallbackQuery):
+    if not admin(c):
+        await c.answer('Нет доступа', show_alert=True)
+        return
+    await c.message.edit_text('АДМИН-ПАНЕЛЬ\\n\\nВыберите раздел управления.', reply_markup=kb_admin())
+    await c.answer()
 
 
 @router.callback_query(F.data == 'adm_broadcast')
@@ -191,52 +229,27 @@ async def add_account(c: CallbackQuery):
         await c.answer('Добавление аккаунта доступно только в личном чате с ботом.', show_alert=True)
         return
     account_manager.request_api_id(c.from_user.id)
-    kb = InlineKeyboardBuilder()
-    kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-    await c.message.answer('Добавление Telethon-аккаунта.\\n1) Отправьте API ID из https://my.telegram.org.', reply_markup=kb.as_markup())
+    await c.message.answer('Добавление Telethon-аккаунта.\n1) Отправьте API ID из https://my.telegram.org.')
     await c.answer()
 
 
 @router.message(F.text & ~F.text.startswith('/'))
 async def auth_text_input(m: Message):
     if not admin(m) or not account_manager or m.chat.type != 'private':
-        return
+        raise SkipHandler
 
-    if m.from_user.id in pending_admin_user_search:
-        pending_admin_user_search.discard(m.from_user.id)
-        raw = (m.text or '').strip()
-        target = await _resolve_user_reference(raw)
-        if not target:
-            kb = InlineKeyboardBuilder()
-            kb.button(text='Повторить поиск', callback_data='adm_user_search')
-            kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-            kb.adjust(1)
-            await m.answer('Пользователь не найден. Он должен хотя бы раз запустить бота командой /start.', reply_markup=kb.as_markup())
-            return
-        kb = InlineKeyboardBuilder()
-        kb.button(text=f'Открыть карточку · ID {target.id}', callback_data=f'adm_user:{target.id}')
-        kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-        kb.adjust(1)
-        await m.answer(f'Пользователь найден: {_user_label(target.username, target.id)}\\nTelegram ID: {target.id}', reply_markup=kb.as_markup())
-        return
-
-    if m.from_user.id in pending_revoke_input:
-        pending_revoke_input.discard(m.from_user.id)
-        raw = (m.text or '').strip()
-        target = await _resolve_user_reference(raw)
-        if not target:
-            kb = InlineKeyboardBuilder()
-            kb.button(text='Повторить', callback_data='adm_revoke_prompt')
-            kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-            kb.adjust(1)
-            await m.answer('Пользователь не найден. Отправьте Telegram ID или @username.', reply_markup=kb.as_markup())
-            return
-        async with Session() as db:
-            row = await db.get(User, target.id)
-            row.access_until = None
-            await db.commit()
-        await m.answer(f'Доступ отозван.\\nПользователь: {_user_label(target.username, target.id)}')
-        return
+    # This router is registered before the user router. Only consume ordinary
+    # text while an explicit admin input step is active; otherwise let user
+    # features (including direct multi-chat parsing) receive the message.
+    has_admin_input = (
+        m.from_user.id in pending_profile_search
+        or m.from_user.id in pending_room_action
+        or m.from_user.id in pending_gift_diagnostics
+        or account_manager.setup_stage(m.from_user.id) in {'api_id', 'api_hash', 'phone'}
+        or account_manager.pending_stage(m.from_user.id) in {'code', 'password'}
+    )
+    if not has_admin_input:
+        raise SkipHandler
 
     if m.from_user.id in pending_profile_search:
         pending_profile_search.discard(m.from_user.id)
@@ -493,9 +506,7 @@ async def room_create(c: CallbackQuery):
     if c.from_user.id not in settings.admins:
         await c.answer('Нет доступа', show_alert=True); return
     pending_room_action[c.from_user.id] = ('create', None)
-    kb = InlineKeyboardBuilder()
-    kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-    await c.message.answer('Отправьте название новой комнаты.', reply_markup=kb.as_markup())
+    await c.message.answer('Отправьте название новой комнаты.')
     await c.answer()
 
 
@@ -526,9 +537,7 @@ async def room_add(c: CallbackQuery):
         await c.answer('Нет доступа', show_alert=True); return
     room_id = int(c.data.split(':', 1)[1])
     pending_room_action[c.from_user.id] = ('add', room_id)
-    kb = InlineKeyboardBuilder()
-    kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-    await c.message.answer('Отправьте публичную ссылку на чат, например https://t.me/example.', reply_markup=kb.as_markup())
+    await c.message.answer('Отправьте публичную ссылку на чат, например https://t.me/example.')
     await c.answer()
 
 
@@ -577,13 +586,10 @@ async def start_gift_diagnostic(c: CallbackQuery):
             await c.answer('Сначала включите этот аккаунт.', show_alert=True)
             return
     pending_gift_diagnostics[c.from_user.id] = account_id
-    kb = InlineKeyboardBuilder()
-    kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
     await c.message.answer(
-        f'Диагностика NFT через аккаунт {account_id}.\\n'
-        'Отправьте username владельца, например @My_name_sly.\\n'
-        'Будут показаны типы объектов, число подарков и ссылки t.me/nft.',
-        reply_markup=kb.as_markup()
+        f'Диагностика NFT через аккаунт {account_id}.\n'
+        'Отправьте username владельца, например @My_name_sly.\n'
+        'Будут показаны типы объектов, число подарков и ссылки t.me/nft.'
     )
     await c.answer()
 
@@ -862,8 +868,7 @@ async def admin_settings_page(c: CallbackQuery):
     keys = [
         ('parser_max_results', 'Максимум профилей за поиск'),
         ('trial_max_profiles', 'Лимит пробного доступа'),
-        ('parser_cooldown_seconds', 'Кулдаун основного парсера, сек.'),
-        ('personal_parser_cooldown_seconds', 'Кулдаун «Моего парсера», сек.'),
+        ('parser_cooldown_seconds', 'Кулдаун пользователей, сек.'),
         ('access_hours', 'Длительность покупки, часов'),
         ('ton_price', 'Цена доступа, TON'),
     ]
@@ -895,8 +900,7 @@ async def admin_edit_setting(c: CallbackQuery):
     choices = {
         'parser_max_results': [1, 3, 5, 10, 20, 50, 100],
         'trial_max_profiles': [1, 3, 5, 10, 20],
-        'parser_cooldown_seconds': [0, 60, 180, 300, 600, 1800, 3600],
-        'personal_parser_cooldown_seconds': [0, 60, 120, 180, 300, 600, 900, 1800, 3600],
+        'parser_cooldown_seconds': [0, 60, 300, 600, 1800, 3600],
         'access_hours': [1, 6, 12, 24, 72, 168, 720],
         'ton_price': [1, 2, 3, 5, 10, 20],
     }
@@ -925,48 +929,6 @@ async def admin_set_setting(c: CallbackQuery):
     except Exception as exc:
         await c.answer(f'Ошибка: {str(exc)[:100]}', show_alert=True); return
     await admin_settings_page(c)
-
-
-@router.callback_query(F.data == 'adm_user_search')
-async def admin_user_search_start(c: CallbackQuery):
-    if c.from_user.id not in settings.admins:
-        await c.answer('Нет доступа', show_alert=True)
-        return
-    pending_admin_user_search.add(c.from_user.id)
-    kb = InlineKeyboardBuilder()
-    kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-    await c.message.answer('Поиск пользователя\\nОтправьте Telegram ID или @username.', reply_markup=kb.as_markup())
-    await c.answer()
-
-
-@router.callback_query(F.data == 'adm_revoke_prompt')
-async def admin_revoke_prompt(c: CallbackQuery):
-    if c.from_user.id not in settings.admins:
-        await c.answer('Нет доступа', show_alert=True)
-        return
-    pending_revoke_input.add(c.from_user.id)
-    kb = InlineKeyboardBuilder()
-    kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-    await c.message.answer('Отправьте Telegram ID или @username пользователя, которому нужно отозвать доступ.', reply_markup=kb.as_markup())
-    await c.answer()
-
-
-@router.callback_query(F.data == 'adm_admin_input_cancel')
-async def admin_input_cancel(c: CallbackQuery):
-    if c.from_user.id not in settings.admins:
-        await c.answer('Нет доступа', show_alert=True)
-        return
-    pending_admin_user_search.discard(c.from_user.id)
-    pending_revoke_input.discard(c.from_user.id)
-    pending_profile_search.discard(c.from_user.id)
-    pending_gift_diagnostics.pop(c.from_user.id, None)
-    pending_room_action.pop(c.from_user.id, None)
-    pending_broadcast_input.discard(c.from_user.id)
-    pending_broadcast_content.pop(c.from_user.id, None)
-    if account_manager is not None:
-        account_manager.pending.pop(c.from_user.id, None)
-    await c.message.edit_text('Операция отменена. Теперь можно свободно писать боту.', reply_markup=kb_admin())
-    await c.answer('Отменено')
 
 
 @router.callback_query(F.data == 'adm_profile_search')
@@ -1248,15 +1210,23 @@ async def admin_grant_command(m: Message, bot):
 @router.message(Command('revoke'))
 async def admin_revoke_command(m: Message, bot):
     if not admin(m): return
-    parts = (m.text or '').split()
-    if len(parts) == 1:
-        pending_revoke_input.add(m.from_user.id)
-        kb = InlineKeyboardBuilder()
-        kb.button(text='Отмена', callback_data='adm_admin_input_cancel')
-        await m.answer('Отправьте Telegram ID или @username пользователя для отзыва доступа.', reply_markup=kb.as_markup())
-        return
+    raw_text = (m.text or '').strip()
+    parts = raw_text.split()
+    # If a pasted multi-line message starts with "/revoke" but also contains
+    # chat links, it is not an access-revocation command. Let the user router
+    # process it as an ordinary multi-chat submission.
+    if len(parts) != 2 and re.search(r'https?://t\\.me/|(?m)^@?[A-Za-z0-9_]{4,}$', raw_text):
+        raise SkipHandler
     if len(parts) != 2:
-        await m.answer('Формат: /revoke @username или /revoke TELEGRAM_ID')
+        kb = InlineKeyboardBuilder()
+        kb.button(text='Отмена', callback_data='adm_cancel_all')
+        kb.adjust(1)
+        await m.answer(
+            'Команда /revoke ожидает ровно один Telegram ID или @username.\\n'
+            'Пример: /revoke @username\\n\\n'
+            'Если вы хотели отправить ссылки на чаты, уберите слово /revoke в начале сообщения.',
+            reply_markup=kb.as_markup()
+        )
         return
     user = await _resolve_user_reference(parts[1])
     if not user:
