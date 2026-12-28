@@ -17,6 +17,7 @@ router = Router()
 account_manager: AccountManager | None = None
 parser_service = None
 pending_gift_diagnostics: dict[int, int] = {}
+pending_profile_search: set[int] = set()
 pending_room_action: dict[int, tuple[str, int | None]] = {}
 pending_broadcast_content: dict[int, tuple[int, int]] = {}
 pending_broadcast_input: set[int] = set()
@@ -34,6 +35,7 @@ def kb_admin():
     kb.button(text='Мониторинг', callback_data='adm_status')
     kb.button(text='Настройки парсера и доступа', callback_data='adm_settings')
     kb.button(text='Пользователи и доступы', callback_data='adm_users')
+    kb.button(text='Поиск NFT-профиля по ID / username', callback_data='adm_profile_search')
     kb.button(text='Платежи', callback_data='adm_payments')
     kb.button(text='Рассылка', callback_data='adm_broadcast')
     kb.button(text='Очистить найденные NFT-профили', callback_data='adm_db_reset')
@@ -193,6 +195,64 @@ async def add_account(c: CallbackQuery):
 @router.message(F.text & ~F.text.startswith('/'))
 async def auth_text_input(m: Message):
     if not admin(m) or not account_manager or m.chat.type != 'private':
+        return
+
+    if m.from_user.id in pending_profile_search:
+        pending_profile_search.discard(m.from_user.id)
+        raw = (m.text or '').strip()
+        if raw.startswith('https://t.me/'):
+            raw = raw.split('t.me/', 1)[1].split('?', 1)[0].strip('/')
+        raw = raw.lstrip('@')
+        if not raw or '/' in raw or raw.startswith('+'):
+            await m.answer('Укажите числовой Telegram ID или публичный username, например @username.')
+            return
+        status_message = await m.answer('Ищу профиль и доступную информацию о NFT…')
+        try:
+            stored = None
+            async with Session() as db:
+                if raw.isdigit():
+                    stored = await db.scalar(select(OwnerProfile).where(OwnerProfile.telegram_user_id == int(raw)))
+                else:
+                    stored = await db.scalar(select(OwnerProfile).where(func.lower(OwnerProfile.username) == raw.lower()))
+            entity = None
+            live_result = None
+            live_error = None
+            if account_manager:
+                async with Session() as db:
+                    accs = (await db.scalars(select(TgAccount).where(
+                        TgAccount.is_enabled.is_(True), TgAccount.is_authorized.is_(True)
+                    ).order_by(TgAccount.id))).all()
+                for acc in accs:
+                    try:
+                        client = await account_manager.ensure_client(acc.id)
+                        entity = await client.get_entity(int(raw) if raw.isdigit() else raw)
+                        live_result = await inspect_profile_gifts(client, entity)
+                        break
+                    except Exception as exc:
+                        live_error = type(exc).__name__
+            if not stored and entity is None:
+                await status_message.edit_text('Профиль не найден в общей базе и не удалось открыть его через подключённые аккаунты. Для поиска по ID профиль должен ранее встречаться в базе или быть доступен аккаунту.')
+                return
+            uid = stored.telegram_user_id if stored else entity.id
+            username = (getattr(entity, 'username', None) if entity else None) or (stored.username if stored else None)
+            display = ' '.join(filter(None, [getattr(entity, 'first_name', None) if entity else None,
+                                             getattr(entity, 'last_name', None) if entity else None])) or (stored.display_name if stored else '—')
+            gift_count = live_result['unique_count'] if live_result else (stored.gift_count if stored else 0)
+            gift_links = live_result['links'] if live_result else ((stored.gift_links or '').splitlines() if stored else [])
+            lines = ['ИНФОРМАЦИЯ О NFT-ПРОФИЛЕ', f'Имя: {display}', f'Username: @{username}' if username else 'Username: отсутствует',
+                     f'Telegram ID: {uid}', f'Коллекционных NFT: {gift_count}',
+                     f'Источник: {"актуальная проверка Telegram" if live_result else "общая база бота"}']
+            if stored:
+                lines.append(f'Первое обнаружение: {stored.discovered_at:%d.%m.%Y %H:%M UTC}')
+                lines.append(f'Исходный чат: {stored.source_chat_title or "не указан"}')
+                lines.append(f'Кому выдан: {stored.issued_to_user_id or "не выдан"}')
+            if gift_links:
+                lines.append('NFT-ссылки:\n' + '\n'.join(gift_links[:30]))
+            if live_error and not live_result:
+                lines.append(f'Текущая проверка Telegram недоступна ({live_error}); показаны сохранённые данные.')
+            await status_message.edit_text('\n'.join(lines), disable_web_page_preview=True)
+        except Exception as exc:
+            await status_message.edit_text(f'Ошибка поиска профиля: {type(exc).__name__}: {str(exc)[:300]}')
         return
 
     room_action = pending_room_action.get(m.from_user.id)
@@ -754,8 +814,7 @@ async def admin_settings_page(c: CallbackQuery):
     keys = [
         ('parser_max_results', 'Максимум профилей за поиск'),
         ('trial_max_profiles', 'Лимит пробного доступа'),
-        ('parser_cooldown_seconds', 'Кулдаун основного парсера, сек.'),
-        ('personal_parser_cooldown_seconds', 'Кулдаун «Моего парсера», сек.'),
+        ('parser_cooldown_seconds', 'Кулдаун пользователей, сек.'),
         ('access_hours', 'Длительность покупки, часов'),
         ('ton_price', 'Цена доступа, TON'),
     ]
@@ -787,8 +846,7 @@ async def admin_edit_setting(c: CallbackQuery):
     choices = {
         'parser_max_results': [1, 3, 5, 10, 20, 50, 100],
         'trial_max_profiles': [1, 3, 5, 10, 20],
-        'parser_cooldown_seconds': [0, 60, 180, 300, 600, 1800, 3600],
-        'personal_parser_cooldown_seconds': [0, 60, 120, 180, 300, 600, 900, 1800, 3600],
+        'parser_cooldown_seconds': [0, 60, 300, 600, 1800, 3600],
         'access_hours': [1, 6, 12, 24, 72, 168, 720],
         'ton_price': [1, 2, 3, 5, 10, 20],
     }
@@ -817,6 +875,25 @@ async def admin_set_setting(c: CallbackQuery):
     except Exception as exc:
         await c.answer(f'Ошибка: {str(exc)[:100]}', show_alert=True); return
     await admin_settings_page(c)
+
+
+@router.callback_query(F.data == 'adm_profile_search')
+async def admin_profile_search_start(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True)
+        return
+    pending_profile_search.add(c.from_user.id)
+    kb = InlineKeyboardBuilder()
+    kb.button(text='Отмена', callback_data='adm_profile_search_cancel')
+    await c.message.answer('Отправьте Telegram ID или публичный username профиля, например 123456789 или @username.', reply_markup=kb.as_markup())
+    await c.answer()
+
+
+@router.callback_query(F.data == 'adm_profile_search_cancel')
+async def admin_profile_search_cancel(c: CallbackQuery):
+    pending_profile_search.discard(c.from_user.id)
+    await c.answer('Поиск отменён')
+    await c.message.edit_text('Поиск профиля отменён.')
 
 
 @router.callback_query(F.data == 'adm_users')
@@ -861,15 +938,15 @@ async def admin_user_detail(c: CallbackQuery):
         f'Доступ активен: {"да" if active else "нет"}\nДоступ до: {until}\n'
         f'Пробный использован: {"да" if u.trial_used else "нет"}\n'
         f'Профилей в пробном: {u.trial_profiles_sent}\nВыдано NFT-профилей: {profiles}\n'
-        f'Исключение из кулдауна личного парсера: {"включено" if getattr(u, "personal_parser_cooldown_exempt", False) else "выключено"}\n'
-        f'Платежей: {len(payments)}'
+        f'Платежей: {len(payments)}\nЗаблокирован: {"да" if u.is_blocked else "нет"}'
     )
     kb = InlineKeyboardBuilder()
     for hours in (24, 72, 168, 720):
         kb.button(text=f'+{hours} ч.', callback_data=f'adm_grant:{uid}:{hours}')
     kb.button(text='Отозвать доступ', callback_data=f'adm_revoke:{uid}')
-    kb.button(text='Сбросить кулдаун «Моего парсера»', callback_data=f'adm_cooldown_reset:{uid}')
-    kb.button(text=('Убрать кулдаун навсегда' if not getattr(u, 'personal_parser_cooldown_exempt', False) else 'Вернуть кулдаун'), callback_data=f'adm_cooldown_toggle:{uid}')
+    kb.button(text='Разблокировать' if u.is_blocked else 'Заблокировать', callback_data=f'adm_block:{uid}')
+    kb.button(text='Сбросить пробный лимит', callback_data=f'adm_reset_trial:{uid}')
+    kb.button(text='Сбросить кулдаун', callback_data=f'adm_reset_cooldown:{uid}')
     kb.button(text='Платежи пользователя', callback_data=f'adm_userpayments:{uid}')
     kb.button(text='Назад к пользователям', callback_data='adm_users')
     kb.adjust(2, 1, 1, 1, 1, 1)
@@ -877,39 +954,52 @@ async def admin_user_detail(c: CallbackQuery):
     await c.answer()
 
 
-@router.callback_query(F.data.startswith('adm_cooldown_reset:'))
-async def admin_reset_user_cooldown(c: CallbackQuery):
+@router.callback_query(F.data.startswith('adm_block:'))
+async def admin_toggle_block(c: CallbackQuery, bot):
     if c.from_user.id not in settings.admins:
-        await c.answer('Нет доступа', show_alert=True)
-        return
+        await c.answer('Нет доступа', show_alert=True); return
     uid = int(c.data.split(':', 1)[1])
     async with Session() as db:
-        user = await db.get(User, uid)
-        if not user:
-            await c.answer('Пользователь не найден', show_alert=True)
-            return
-        user.last_personal_parser_at = None
+        u = await db.get(User, uid)
+        if not u:
+            await c.answer('Пользователь не найден', show_alert=True); return
+        u.is_blocked = not u.is_blocked
+        blocked = u.is_blocked
         await db.commit()
-    await c.answer('Кулдаун «Моего парсера» сброшен.', show_alert=True)
+    try:
+        await bot.send_message(uid, 'Доступ к парсеру ограничен администратором.' if blocked else 'Ограничение доступа снято администратором.')
+    except Exception:
+        pass
     await admin_user_detail(c)
 
 
-@router.callback_query(F.data.startswith('adm_cooldown_toggle:'))
-async def admin_toggle_user_cooldown_exemption(c: CallbackQuery):
+@router.callback_query(F.data.startswith('adm_reset_trial:'))
+async def admin_reset_trial(c: CallbackQuery):
     if c.from_user.id not in settings.admins:
-        await c.answer('Нет доступа', show_alert=True)
-        return
+        await c.answer('Нет доступа', show_alert=True); return
     uid = int(c.data.split(':', 1)[1])
     async with Session() as db:
-        user = await db.get(User, uid)
-        if not user:
-            await c.answer('Пользователь не найден', show_alert=True)
-            return
-        user.personal_parser_cooldown_exempt = not bool(user.personal_parser_cooldown_exempt)
-        enabled = user.personal_parser_cooldown_exempt
+        u = await db.get(User, uid)
+        if not u:
+            await c.answer('Пользователь не найден', show_alert=True); return
+        u.trial_used = False
+        u.trial_profiles_sent = 0
         await db.commit()
-    await c.answer('Кулдаун отключён для этого пользователя.' if enabled else 'Обычный кулдаун восстановлен.', show_alert=True)
     await admin_user_detail(c)
+
+
+@router.callback_query(F.data.startswith('adm_reset_cooldown:'))
+async def admin_reset_cooldown(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True); return
+    uid = int(c.data.split(':', 1)[1])
+    async with Session() as db:
+        u = await db.get(User, uid)
+        if not u:
+            await c.answer('Пользователь не найден', show_alert=True); return
+        u.last_parser_at = None
+        await db.commit()
+    await c.answer('Кулдаун сброшен')
 
 
 @router.callback_query(F.data.startswith('adm_grant:'))
