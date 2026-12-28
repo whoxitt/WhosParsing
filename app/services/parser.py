@@ -147,7 +147,7 @@ class ParserService:
         )
         return "sent", count, links
 
-    async def run_for(self, telegram_user_id: int, send_result, send_status, personal: bool = False, limit_override: int | None = None):
+    async def run_for(self, telegram_user_id: int, send_result, send_status, personal: bool = False, limit_override: int | None = None, personal_chat: tuple[int, int] | None = None):
         lock = self.user_locks.setdefault(telegram_user_id, asyncio.Lock())
         if lock.locked():
             await send_status('Ваш поиск уже выполняется.', False)
@@ -217,10 +217,18 @@ class ParserService:
 
                 async with Session() as db:
                     if personal:
+                        # Personal runs must be scoped to the exact chat link submitted
+                        # for this run. Do not scan every chat the user has ever saved.
+                        if personal_chat is None:
+                            await send_status('Не выбран чат для личного поиска. Отправьте ссылку на чат заново.', False)
+                            return
+                        selected_account_id, selected_peer_id = personal_chat
                         own = (await db.scalars(select(PersonalChat).where(
                             PersonalChat.user_id == telegram_user_id,
+                            PersonalChat.account_id == selected_account_id,
+                            PersonalChat.peer_id == selected_peer_id,
                             PersonalChat.enabled.is_(True)
-                        ).order_by(PersonalChat.id))).all()
+                        ).limit(1))).all()
                         chats = [SimpleNamespace(account_id=x.account_id, peer_id=x.peer_id, title=x.title, id=x.id) for x in own]
                     else:
                         chats = (await db.scalars(
