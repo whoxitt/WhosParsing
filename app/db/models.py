@@ -11,13 +11,12 @@ class User(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)  # Telegram user id
     username: Mapped[str | None] = mapped_column(String(64))
     trial_used: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_blocked: Mapped[bool] = mapped_column(Boolean, default=False)
     trial_profiles_sent: Mapped[int] = mapped_column(Integer, default=0)
     access_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     referred_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey('users.id'))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     last_parser_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    last_personal_parser_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    personal_parser_cooldown_exempt: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 class TgAccount(Base):
     __tablename__ = 'tg_accounts'

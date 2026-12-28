@@ -11,9 +11,8 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         # Additive migration for existing PostgreSQL installations.
+        await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN NOT NULL DEFAULT FALSE"))
         await conn.execute(text("ALTER TABLE tg_accounts ADD COLUMN IF NOT EXISTS api_id BIGINT"))
-        await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS personal_parser_cooldown_exempt BOOLEAN NOT NULL DEFAULT FALSE"))
-        await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_personal_parser_at TIMESTAMPTZ"))
         await conn.execute(text("ALTER TABLE tg_accounts ADD COLUMN IF NOT EXISTS api_hash_encrypted TEXT"))
         await conn.execute(text("CREATE TABLE IF NOT EXISTS chat_rooms (id SERIAL PRIMARY KEY, name VARCHAR(128) NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"))
         # Older installations may already have chat_rooms.created_at as NOT NULL
