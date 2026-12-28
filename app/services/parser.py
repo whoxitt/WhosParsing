@@ -174,15 +174,15 @@ class ParserService:
                         await send_status('Доступ не активен или лимит пробного периода исчерпан. Оформите доступ в главном меню.', False)
                         return
                     from app.services.bot_settings import get_value
-                    cooldown_seconds = 180 if personal else await get_value("parser_cooldown_seconds")
+                    cooldown_seconds = await get_value("personal_parser_cooldown_seconds") if personal else await get_value("parser_cooldown_seconds")
                     max_results = min(10, limit_override or 10) if personal else await get_value("parser_max_results")
                     trial_limit = await get_value("trial_max_profiles")
                     is_admin = telegram_user_id in settings.admins
-                    if (personal or not is_admin) and user.last_parser_at and now - user.last_parser_at < timedelta(seconds=cooldown_seconds):
+                    if not is_admin and user.last_parser_at and now - user.last_parser_at < timedelta(seconds=cooldown_seconds):
                         left = int(cooldown_seconds - (now - user.last_parser_at).total_seconds())
                         await send_status(f'Следующий запуск будет доступен через {max(left, 1)} сек.', False)
                         return
-                    if personal or not is_admin:
+                    if not is_admin:
                         user.last_parser_at = now
                     trial_remaining = trial_limit - user.trial_profiles_sent
                     await db.commit()
