@@ -754,7 +754,8 @@ async def admin_settings_page(c: CallbackQuery):
     keys = [
         ('parser_max_results', 'Максимум профилей за поиск'),
         ('trial_max_profiles', 'Лимит пробного доступа'),
-        ('parser_cooldown_seconds', 'Кулдаун пользователей, сек.'),
+        ('parser_cooldown_seconds', 'Кулдаун основного парсера, сек.'),
+        ('personal_parser_cooldown_seconds', 'Кулдаун «Моего парсера», сек.'),
         ('access_hours', 'Длительность покупки, часов'),
         ('ton_price', 'Цена доступа, TON'),
     ]
@@ -786,7 +787,8 @@ async def admin_edit_setting(c: CallbackQuery):
     choices = {
         'parser_max_results': [1, 3, 5, 10, 20, 50, 100],
         'trial_max_profiles': [1, 3, 5, 10, 20],
-        'parser_cooldown_seconds': [0, 60, 300, 600, 1800, 3600],
+        'parser_cooldown_seconds': [0, 60, 180, 300, 600, 1800, 3600],
+        'personal_parser_cooldown_seconds': [0, 60, 120, 180, 300, 600, 900, 1800, 3600],
         'access_hours': [1, 6, 12, 24, 72, 168, 720],
         'ton_price': [1, 2, 3, 5, 10, 20],
     }
@@ -859,17 +861,55 @@ async def admin_user_detail(c: CallbackQuery):
         f'Доступ активен: {"да" if active else "нет"}\nДоступ до: {until}\n'
         f'Пробный использован: {"да" if u.trial_used else "нет"}\n'
         f'Профилей в пробном: {u.trial_profiles_sent}\nВыдано NFT-профилей: {profiles}\n'
+        f'Исключение из кулдауна личного парсера: {"включено" if getattr(u, "personal_parser_cooldown_exempt", False) else "выключено"}\n'
         f'Платежей: {len(payments)}'
     )
     kb = InlineKeyboardBuilder()
     for hours in (24, 72, 168, 720):
         kb.button(text=f'+{hours} ч.', callback_data=f'adm_grant:{uid}:{hours}')
     kb.button(text='Отозвать доступ', callback_data=f'adm_revoke:{uid}')
+    kb.button(text='Сбросить кулдаун «Моего парсера»', callback_data=f'adm_cooldown_reset:{uid}')
+    kb.button(text=('Убрать кулдаун навсегда' if not getattr(u, 'personal_parser_cooldown_exempt', False) else 'Вернуть кулдаун'), callback_data=f'adm_cooldown_toggle:{uid}')
     kb.button(text='Платежи пользователя', callback_data=f'adm_userpayments:{uid}')
     kb.button(text='Назад к пользователям', callback_data='adm_users')
-    kb.adjust(2, 1, 1, 1)
+    kb.adjust(2, 1, 1, 1, 1, 1)
     await c.message.edit_text(text, reply_markup=kb.as_markup())
     await c.answer()
+
+
+@router.callback_query(F.data.startswith('adm_cooldown_reset:'))
+async def admin_reset_user_cooldown(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True)
+        return
+    uid = int(c.data.split(':', 1)[1])
+    async with Session() as db:
+        user = await db.get(User, uid)
+        if not user:
+            await c.answer('Пользователь не найден', show_alert=True)
+            return
+        user.last_personal_parser_at = None
+        await db.commit()
+    await c.answer('Кулдаун «Моего парсера» сброшен.', show_alert=True)
+    await admin_user_detail(c)
+
+
+@router.callback_query(F.data.startswith('adm_cooldown_toggle:'))
+async def admin_toggle_user_cooldown_exemption(c: CallbackQuery):
+    if c.from_user.id not in settings.admins:
+        await c.answer('Нет доступа', show_alert=True)
+        return
+    uid = int(c.data.split(':', 1)[1])
+    async with Session() as db:
+        user = await db.get(User, uid)
+        if not user:
+            await c.answer('Пользователь не найден', show_alert=True)
+            return
+        user.personal_parser_cooldown_exempt = not bool(user.personal_parser_cooldown_exempt)
+        enabled = user.personal_parser_cooldown_exempt
+        await db.commit()
+    await c.answer('Кулдаун отключён для этого пользователя.' if enabled else 'Обычный кулдаун восстановлен.', show_alert=True)
+    await admin_user_detail(c)
 
 
 @router.callback_query(F.data.startswith('adm_grant:'))
