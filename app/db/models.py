@@ -16,6 +16,8 @@ class User(Base):
     referred_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey('users.id'))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     last_parser_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_personal_parser_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    personal_parser_cooldown_exempt: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 class TgAccount(Base):
     __tablename__ = 'tg_accounts'
