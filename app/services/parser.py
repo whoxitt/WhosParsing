@@ -147,7 +147,7 @@ class ParserService:
         )
         return "sent", count, links
 
-    async def run_for(self, telegram_user_id: int, send_result, send_status, personal: bool = False, limit_override: int | None = None):
+    async def run_for(self, telegram_user_id: int, send_result, send_status, personal: bool = False, limit_override: int | None = None, chats_override=None, chat_member_counts=None):
         lock = self.user_locks.setdefault(telegram_user_id, asyncio.Lock())
         if lock.locked():
             await send_status('Ваш поиск уже выполняется.', False)
@@ -163,6 +163,9 @@ class ParserService:
                     if not user:
                         await send_status('Пользователь не найден. Выполните /start.', False)
                         return
+                    if user.is_blocked and telegram_user_id not in settings.admins:
+                        await send_status('Доступ к парсеру ограничен администратором.', False)
+                        return
                     paid_active = bool(user.access_until and user.access_until > now)
                     from app.services.bot_settings import get_value
                     trial_limit = await get_value("trial_max_profiles")
@@ -171,19 +174,15 @@ class ParserService:
                         await send_status('Доступ не активен или лимит пробного периода исчерпан. Оформите доступ в главном меню.', False)
                         return
                     from app.services.bot_settings import get_value
-                    cooldown_seconds = await get_value("personal_parser_cooldown_seconds") if personal else await get_value("parser_cooldown_seconds")
+                    cooldown_seconds = 180 if personal else await get_value("parser_cooldown_seconds")
                     max_results = min(10, limit_override or 10) if personal else await get_value("parser_max_results")
                     trial_limit = await get_value("trial_max_profiles")
                     is_admin = telegram_user_id in settings.admins
-                    cooldown_exempt = bool(personal and getattr(user, "personal_parser_cooldown_exempt", False))
-                    cooldown_field = user.last_personal_parser_at if personal else user.last_parser_at
-                    if (personal or not is_admin) and not cooldown_exempt and cooldown_field and now - cooldown_field < timedelta(seconds=cooldown_seconds):
-                        left = int(cooldown_seconds - (now - cooldown_field).total_seconds())
+                    if (personal or not is_admin) and user.last_parser_at and now - user.last_parser_at < timedelta(seconds=cooldown_seconds):
+                        left = int(cooldown_seconds - (now - user.last_parser_at).total_seconds())
                         await send_status(f'Следующий запуск будет доступен через {max(left, 1)} сек.', False)
                         return
-                    if personal:
-                        user.last_personal_parser_at = now
-                    elif not is_admin:
+                    if personal or not is_admin:
                         user.last_parser_at = now
                     trial_remaining = trial_limit - user.trial_profiles_sent
                     await db.commit()
@@ -220,7 +219,11 @@ class ParserService:
                     )
 
                 async with Session() as db:
-                    if personal:
+                    if chats_override is not None:
+                        # A personal search is strictly scoped to the chat links
+                        # supplied for this run; saved chats are never added implicitly.
+                        chats = list(chats_override)
+                    elif personal:
                         own = (await db.scalars(select(PersonalChat).where(
                             PersonalChat.user_id == telegram_user_id,
                             PersonalChat.enabled.is_(True)
@@ -426,6 +429,16 @@ class ParserService:
                 )
                 if found_names:
                     final_text += "\n\nНайдены владельцы NFT:\n" + "\n".join(found_names)
+                if personal and chat_member_counts:
+                    known_total = sum(v for v in chat_member_counts.values() if isinstance(v, int))
+                    unknown = sum(1 for v in chat_member_counts.values() if v is None)
+                    final_text += "\n\nУчастники по чатам:\n" + "\n".join(
+                        f"{title}: {count if count is not None else 'не удалось определить'}"
+                        for title, count in chat_member_counts.items()
+                    )
+                    final_text += f"\nВсего участников (по данным Telegram): {known_total}"
+                    if unknown:
+                        final_text += f"\nЧатов без точного счётчика: {unknown}"
                 if notification_errors:
                     final_text += (
                         f"\n\nВнимание: {notification_errors} уведомлений не доставлено. "
