@@ -147,7 +147,7 @@ class ParserService:
         )
         return "sent", count, links
 
-    async def run_for(self, telegram_user_id: int, send_result, send_status, personal: bool = False, limit_override: int | None = None, personal_chat: tuple[int, int] | None = None):
+    async def run_for(self, telegram_user_id: int, send_result, send_status, personal: bool = False, limit_override: int | None = None):
         lock = self.user_locks.setdefault(telegram_user_id, asyncio.Lock())
         if lock.locked():
             await send_status('Ваш поиск уже выполняется.', False)
@@ -171,15 +171,19 @@ class ParserService:
                         await send_status('Доступ не активен или лимит пробного периода исчерпан. Оформите доступ в главном меню.', False)
                         return
                     from app.services.bot_settings import get_value
-                    cooldown_seconds = 180 if personal else await get_value("parser_cooldown_seconds")
+                    cooldown_seconds = await get_value("personal_parser_cooldown_seconds") if personal else await get_value("parser_cooldown_seconds")
                     max_results = min(10, limit_override or 10) if personal else await get_value("parser_max_results")
                     trial_limit = await get_value("trial_max_profiles")
                     is_admin = telegram_user_id in settings.admins
-                    if (personal or not is_admin) and user.last_parser_at and now - user.last_parser_at < timedelta(seconds=cooldown_seconds):
-                        left = int(cooldown_seconds - (now - user.last_parser_at).total_seconds())
+                    cooldown_exempt = bool(personal and getattr(user, "personal_parser_cooldown_exempt", False))
+                    cooldown_field = user.last_personal_parser_at if personal else user.last_parser_at
+                    if (personal or not is_admin) and not cooldown_exempt and cooldown_field and now - cooldown_field < timedelta(seconds=cooldown_seconds):
+                        left = int(cooldown_seconds - (now - cooldown_field).total_seconds())
                         await send_status(f'Следующий запуск будет доступен через {max(left, 1)} сек.', False)
                         return
-                    if personal or not is_admin:
+                    if personal:
+                        user.last_personal_parser_at = now
+                    elif not is_admin:
                         user.last_parser_at = now
                     trial_remaining = trial_limit - user.trial_profiles_sent
                     await db.commit()
@@ -217,18 +221,10 @@ class ParserService:
 
                 async with Session() as db:
                     if personal:
-                        # Personal runs must be scoped to the exact chat link submitted
-                        # for this run. Do not scan every chat the user has ever saved.
-                        if personal_chat is None:
-                            await send_status('Не выбран чат для личного поиска. Отправьте ссылку на чат заново.', False)
-                            return
-                        selected_account_id, selected_peer_id = personal_chat
                         own = (await db.scalars(select(PersonalChat).where(
                             PersonalChat.user_id == telegram_user_id,
-                            PersonalChat.account_id == selected_account_id,
-                            PersonalChat.peer_id == selected_peer_id,
                             PersonalChat.enabled.is_(True)
-                        ).limit(1))).all()
+                        ).order_by(PersonalChat.id))).all()
                         chats = [SimpleNamespace(account_id=x.account_id, peer_id=x.peer_id, title=x.title, id=x.id) for x in own]
                     else:
                         chats = (await db.scalars(

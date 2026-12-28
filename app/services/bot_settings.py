@@ -7,6 +7,7 @@ DEFAULTS = {
     'parser_max_results': settings.parser_max_results,
     'trial_max_profiles': settings.trial_max_profiles,
     'parser_cooldown_seconds': settings.parser_cooldown_seconds,
+    'personal_parser_cooldown_seconds': 180,
     'access_hours': settings.access_hours,
     'ton_price': int(settings.ton_price),
 }
